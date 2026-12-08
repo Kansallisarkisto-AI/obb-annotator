@@ -201,7 +201,9 @@ function sliceBoxes(imgH, imgW, sliceH, sliceW, ovH, ovW) {
  *  Model storage (IndexedDB, separate DB from the project autosave)
  *  Models are ~100+ MB, so they are stored once and re-used.
  * ----------------------------------------------------------------- */
-var MODEL_DB = "yolo_obb_editor_models", dbPromise = null;
+var MODEL_DB = "sfrd_obb_annotator_models", dbPromise = null;
+// models stored by earlier versions of the app (before the rename) are moved over on first open
+var LEGACY_MODEL_DB = "yolo_obb_editor_models";
 function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise(function (resolve, reject) {
@@ -212,7 +214,12 @@ function openDb() {
       if (!db.objectStoreNames.contains("info")) db.createObjectStore("info", { keyPath: "key" });
       if (!db.objectStoreNames.contains("data")) db.createObjectStore("data", { keyPath: "key" });
     };
-    req.onsuccess = function (e) { resolve(e.target.result); };
+    req.onsuccess = function (e) {
+      var db = e.target.result;
+      var mig = root.SfrdIdbMigrate ? root.SfrdIdbMigrate.migrateInto(LEGACY_MODEL_DB, db) : Promise.resolve();
+      mig.catch(function (err) { console.warn("[table-cells] legacy model migration failed:", err); })
+        .then(function () { resolve(db); });
+    };
     req.onerror = function (e) { dbPromise = null; reject(e.target.error || new Error("IndexedDB open failed")); };
   });
   return dbPromise;

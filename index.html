@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SfRD Annotation Editor</title>
+<title>SfRD OBB Annotator</title>
 <link rel="stylesheet" href="style.css">
 <script src="enable-threads.js"></script>
 </head>
@@ -11,12 +11,16 @@
 <div id="app">
 
   <header id="topbar">
-    <div class="brand">SfRD Editor</div>
+    <div class="brand">SfRD OBB Annotator</div>
 
     <button id="btnLoad" class="btn">Open Zip&hellip;</button>
     <input type="file" id="fileInput" accept=".zip" hidden>
     <button id="btnNewProject" class="btn">New Project</button>
-    <button id="btnSave" class="btn primary" disabled>Save Zip</button>
+    <button id="btnSave" class="btn primary" disabled title="Save zip in the selected format (Ctrl+S)">Save Zip</button>
+    <select id="saveFormat" class="fmt-select" disabled title="Format used by Save Zip / Ctrl+S">
+      <option value="sfrd" title="classes.txt + labels/*.txt (line items collapsed to field_N classes)">SfRD-OBB</option>
+      <option value="vrdu" title="main/dataset.jsonl + meta.json, mentions extended with obb and empty">VRDU</option>
+    </select>
 
     <div class="sep"></div>
 
@@ -44,6 +48,7 @@
 
     <button id="btnOverlap" class="btn tool active" title="Shade overlapping boxes darker (O)">&#9680; Overlaps</button>
     <button id="btnLabelColors" class="btn tool" title="Tint boxes with their label colors; multi-label boxes get diagonal stripes (L)">&#9638; Label colors</button>
+    <button id="btnLineItems" class="btn tool active" title="Outline and number line items on the canvas (I)">&#9776; Line items</button>
 
     <div class="grow"></div>
     <button id="btnHelp" class="btn icon" title="Help &amp; keyboard shortcuts (? or F1)">? Help</button>
@@ -95,9 +100,9 @@
       </div>
       <div id="emptyState">
         <div class="empty-card">
-          <h2>YOLO&#8209;OBB Annotation Editor</h2>
-          <p>Open a Label&nbsp;Studio&#8209;style YOLO&#8209;OBB export (.zip) to begin, or start a brand new project.</p>
-          <p class="hint">Expected zip layout: <code>classes.txt</code>, <code>notes.json</code>, <code>images/</code>, <code>labels/</code></p>
+          <h2>SfRD OBB Annotator</h2>
+          <p>Open an SfRD&#8209;OBB (Label&nbsp;Studio&#8209;style OBB) or VRDU export (.zip) to begin, or start a brand new project.</p>
+          <p class="hint">SfRD&#8209;OBB: <code>classes.txt</code>, <code>notes.json</code>, <code>images/</code>, <code>labels/</code><br>VRDU: <code>main/dataset.jsonl</code>, <code>main/meta.json</code>, <code>main/images/</code></p>
           <button id="btnLoad2" class="btn primary big">Open Zip&hellip;</button>
           <button id="btnNewProject2" class="btn big">New Project</button>
           <p class="hint">or drag &amp; drop a .zip / image files anywhere on this page</p>
@@ -114,6 +119,13 @@
       <section class="panel-block grow-block">
         <h3>Labels for selection</h3>
         <div id="labelChecklist" class="list"></div>
+      </section>
+      <section class="panel-block" id="liBlock">
+        <h3>Line items <span id="liCount" class="badge">0</span>
+          <button id="btnLiGroup" class="small" disabled title="Group the selected boxes into a new line item (G)">+ Group</button>
+          <button id="btnLiSort" class="small" disabled title="Renumber this image's line items top-to-bottom">Sort</button>
+        </h3>
+        <div id="liList" class="list"></div>
       </section>
       <section class="panel-block" id="tcBlock">
         <h3>Table cell detection <span id="tcBadge" class="badge" title="Model status">no model</span></h3>
@@ -173,6 +185,7 @@
 </div>
 
 <script src="vendor/jszip.min.js"></script>
+<script src="idb-migrate.js"></script>
 <script src="table-cells.js"></script>
 <script src="app.js"></script>
 </body>

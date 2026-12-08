@@ -1,5 +1,5 @@
 /* ===================================================================
-   YOLO-OBB Annotation Editor
+   SfRD OBB Annotator
    Pure client-side (file://-safe, no ES modules, no server).
    =================================================================== */
 (function () {
@@ -48,12 +48,12 @@ function updateLoading(text, sub) {
 function hideLoading() { $("#loadingOverlay").hidden = true; }
 
 window.addEventListener("error", function (e) {
-  console.error("[yolo-obb-editor] uncaught error:", e.error || e.message);
+  console.error("[sfrd-obb-annotator] uncaught error:", e.error || e.message);
   hideLoading();
   toast("Unexpected error: " + (e.message || (e.error && e.error.message) || "see console (F12) for details"), "err");
 });
 window.addEventListener("unhandledrejection", function (e) {
-  console.error("[yolo-obb-editor] unhandled promise rejection:", e.reason);
+  console.error("[sfrd-obb-annotator] unhandled promise rejection:", e.reason);
   hideLoading();
   var msg = (e.reason && (e.reason.message || e.reason)) || "see console (F12) for details";
   toast("Unexpected error: " + msg, "err");
@@ -78,12 +78,81 @@ var state = {
 
   shadeOverlaps: true,  // darken areas where boxes overlap
   colorByLabels: false, // tint boxes with their label colors (diagonal stripes when multi-labeled)
+  showLineItems: true,  // outline + number each line item on the canvas
+
+  saveFormat: "sfrd",   // 'sfrd' (SfRD-OBB txt labels) | 'vrdu' (VRDU dataset.jsonl)
+  vrduMatchFuncs: {},   // class name -> VRDU match function name (kept from a loaded meta.json)
 
   loaded: false,
   dirty: false
 };
 
-// Box = { id, pts: Float64Array(8) normalized [x1,y1,x2,y2,x3,y3,x4,y4], labels: number[] (cids), bbox: [minX,minY,maxX,maxY] normalized }
+// Box = {
+//   id, pts: Float64Array(8) normalized [x1,y1,x2,y2,x3,y3,x4,y4], labels: number[] (cids),
+//   bbox: [minX,minY,maxX,maxY] normalized (derived),
+//   li: number|null   -- id of the line item (in this image) the box belongs to; null = regular field
+//   empty: boolean    -- the field is present in the layout but has no value
+//   text: string      -- transcribed value (exported as the VRDU mention text)
+// }
+// Image additionally has lineItems: number[] (ordered line item ids -- the order IS the line item
+// index used on export) and nextLiId. A line item exists as long as at least one box refers to it;
+// ids in lineItems with no boxes are simply skipped (see effectiveLineItems), so undoing a delete
+// brings a line item back at its original position.
+
+function makeBox(im, pts, labels, props) {
+  var b = {
+    id: im.nextBoxId++,
+    pts: pts instanceof Float64Array ? pts : new Float64Array(pts),
+    labels: labels,
+    li: (props && props.li != null) ? props.li : null,
+    empty: !!(props && props.empty),
+    text: (props && typeof props.text === "string") ? props.text : ""
+  };
+  recomputeBBox(b);
+  return b;
+}
+
+function ensureImageLineItemFields(im) {
+  if (!Array.isArray(im.lineItems)) im.lineItems = [];
+  if (!(im.nextLiId > 0)) im.nextLiId = 1;
+  (im.boxes || []).forEach(function (b) {
+    if (b.li === undefined) b.li = null;
+    if (b.empty === undefined) b.empty = false;
+    if (typeof b.text !== "string") b.text = "";
+    if (b.li != null && b.li >= im.nextLiId) im.nextLiId = b.li + 1;
+  });
+}
+
+// Ordered, non-empty line items of an image: [{id, index, boxes:[Box]}].
+function effectiveLineItems(im) {
+  var byId = new Map();
+  (im.boxes || []).forEach(function (b) {
+    if (b.li == null || !b.labels.length) return;
+    var arr = byId.get(b.li);
+    if (!arr) { arr = []; byId.set(b.li, arr); }
+    arr.push(b);
+  });
+  var out = [], seen = new Set();
+  (im.lineItems || []).forEach(function (id) {
+    if (seen.has(id) || !byId.has(id)) return;
+    seen.add(id);
+    out.push({ id: id, boxes: byId.get(id) });
+  });
+  // ids referenced by boxes but missing from the order list go last (defensive)
+  Array.from(byId.keys()).sort(function (a, z) { return a - z; }).forEach(function (id) {
+    if (!seen.has(id)) { seen.add(id); out.push({ id: id, boxes: byId.get(id) }); }
+  });
+  out.forEach(function (li, i) { li.index = i; });
+  return out;
+}
+function lineItemIndexMap(im) {
+  var m = new Map();
+  effectiveLineItems(im).forEach(function (li) { m.set(li.id, li.index); });
+  return m;
+}
+
+var LI_COLORS = ["#7fd1ff", "#ffb454", "#c38fff", "#48d597", "#ff7eb6", "#e6e86b"];
+function lineItemColor(index) { return LI_COLORS[index % LI_COLORS.length]; }
 
 function classPos(cid) {
   for (var i = 0; i < state.classes.length; i++) if (state.classes[i].cid === cid) return i;
@@ -156,10 +225,11 @@ function canonicalPolyKey(coordsArr) {
   return best;
 }
 
-function parseLabelText(text) {
-  // returns { boxes: [Box] (without id assigned yet), nonExactMerges: number }
+// posInfo(pos) -> { base: index into the project's base class names, li: line-item index | null }.
+// Returns { boxes: [{pts, labels:[base idx], li, lines:[raw line numbers]}], nonExactMerges }
+function parseLabelText(text, posInfo) {
   var lines = text.split(/\r\n|\n|\r/);
-  var groups = new Map(); // canonicalKey -> {pts, labels:[], firstRaw}
+  var groups = new Map(); // canonicalKey#li -> {pts, labels:[], firstRaw, li, lines}
   var nonExactMerges = 0;
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].trim();
@@ -167,113 +237,283 @@ function parseLabelText(text) {
     var toks = line.split(/\s+/);
     if (toks.length < 9) continue;
     var cls = parseInt(toks[0], 10);
-    if (!isFinite(cls)) continue;
+    if (!isFinite(cls) || cls < 0) continue;
     var coordsArr = new Array(8);
     for (var k = 0; k < 8; k++) coordsArr[k] = parseFloat(toks[k + 1]);
+    var info = posInfo(cls);
     var rawKey = toks.slice(1, 9).join(",");
-    var key = canonicalPolyKey(coordsArr);
+    // the line item is part of the key: the same rectangle used as a regular field and as a
+    // line-item field (or in two different line items) stays two separate boxes
+    var key = canonicalPolyKey(coordsArr) + "#" + (info.li == null ? "-" : info.li);
     var g = groups.get(key);
     if (!g) {
-      g = { pts: new Float64Array(coordsArr), labels: [], firstRaw: rawKey };
+      g = { pts: new Float64Array(coordsArr), labels: [], firstRaw: rawKey, li: info.li, lines: [] };
       groups.set(key, g);
     } else if (rawKey !== g.firstRaw) {
       nonExactMerges++;
     }
-    g.labels.push(cls);
+    if (g.labels.indexOf(info.base) === -1) g.labels.push(info.base);
+    g.lines.push(i);
   }
   var boxes = [];
-  groups.forEach(function (g) {
-    boxes.push({ pts: g.pts, labels: g.labels });
-  });
+  groups.forEach(function (g) { boxes.push({ pts: g.pts, labels: g.labels, li: g.li, lines: g.lines }); });
   return { boxes: boxes, nonExactMerges: nonExactMerges };
 }
 
-async function loadZipFile(file) {
-  console.log("[yolo-obb-editor] loadZipFile start:", file.name, file.size, "bytes");
-  showLoading("Reading zip\u2026", file.name);
-  try {
-    var zip = await JSZip.loadAsync(file);
-    console.log("[yolo-obb-editor] zip opened, entry count:", Object.keys(zip.files).length);
-    var files = zip.files;
-    var classesEntry = null, notesEntry = null;
-    var labelEntries = [];  // {path, name, entry}
-    var imageEntries = [];  // {path, name, entry}
+/* ---- SfRD-OBB zip (classes.txt + labels/*.txt [+ notes.json]) ------------------------------
+ * Line items are collapsed into numbered classes (<field>_<lineItemIndex>) on save. notes.json
+ * carries an "sfrd" section mapping those collapsed class positions back to their base class and
+ * line-item index (plus per-line empty flags / texts), so a saved zip re-opens losslessly. Without
+ * that section every class is taken literally (a class named "class_0" is never second-guessed). */
+async function parseSfrdObbProject(ctx) {
+  var rawNames = [];
+  if (ctx.classesEntry) {
+    var txt = await ctx.classesEntry.async("string");
+    rawNames = txt.split(/\r\n|\n|\r/).filter(function (l, idx, arr) { return !(l === "" && idx === arr.length - 1); });
+  }
+  var sfrd = null;
+  if (ctx.notesEntry) {
+    try {
+      var notes = JSON.parse(await ctx.notesEntry.async("string"));
+      if (notes && notes.sfrd && typeof notes.sfrd === "object") sfrd = notes.sfrd;
+    } catch (e) { console.warn("[sfrd-obb-annotator] notes.json is not valid JSON -- ignored", e); }
+  }
+  var liMap = (sfrd && sfrd.line_item_classes) || {};
 
-    Object.keys(files).forEach(function (path) {
-      var f = files[path];
-      if (f.dir) return;
-      var base = pickBaseName(path);
-      if (base === "classes.txt") classesEntry = f;
-      else if (base === "notes.json") notesEntry = f;
-      else if (/\/labels\//.test("/" + path) && base.toLowerCase().endsWith(".txt")) {
-        labelEntries.push({ path: path, name: base.replace(/\.txt$/i, ""), entry: f });
-      } else if (/\/images\//.test("/" + path) && /\.(jpe?g|png|bmp|webp|gif)$/i.test(base)) {
-        imageEntries.push({ path: path, name: base, entry: f });
+  var baseNames = [], rawToBase = {};
+  rawNames.forEach(function (name, pos) {
+    if (liMap[pos]) return;
+    rawToBase[pos] = baseNames.length;
+    baseNames.push(name);
+  });
+  function baseByName(name) {
+    var i = baseNames.indexOf(name);
+    if (i < 0) { baseNames.push(name); i = baseNames.length - 1; }
+    return i;
+  }
+  var posCache = {};
+  function posInfo(pos) {
+    if (posCache[pos]) return posCache[pos];
+    var info;
+    var m = liMap[pos];
+    if (m && typeof m.base === "string" && m.line_item >= 0) {
+      info = { base: baseByName(m.base), li: m.line_item | 0 };
+    } else {
+      if (rawToBase[pos] === undefined) { // class id beyond classes.txt
+        rawToBase[pos] = baseNames.length;
+        baseNames.push(rawNames[pos] !== undefined ? rawNames[pos] : "class_" + pos);
+      }
+      info = { base: rawToBase[pos], li: null };
+    }
+    posCache[pos] = info;
+    return info;
+  }
+
+  var labelByStem = {};
+  ctx.labelEntries.forEach(function (le) { labelByStem[le.name] = le; });
+  var images = [], totalNonExactMerges = 0;
+  var sfrdImages = (sfrd && sfrd.images) || {};
+  for (var i = 0; i < ctx.imageEntries.length; i++) {
+    var ie = ctx.imageEntries[i];
+    var stem = ie.name.replace(/\.[^.]+$/, "");
+    var boxesRaw = [];
+    var le = labelByStem[stem];
+    if (le) {
+      var parsed = parseLabelText(await le.entry.async("string"), posInfo);
+      totalNonExactMerges += parsed.nonExactMerges;
+      var extra = sfrdImages[ie.name] || sfrdImages[stem] || {};
+      var emptySet = new Set(extra.empty_lines || []);
+      var texts = extra.text || {};
+      boxesRaw = parsed.boxes.map(function (b) {
+        var empty = false, text = "";
+        b.lines.forEach(function (ln) {
+          if (emptySet.has(ln)) empty = true;
+          if (!text && typeof texts[ln] === "string") text = texts[ln];
+        });
+        return { pts: b.pts, labels: b.labels, li: b.li, empty: empty, text: text };
+      });
+    }
+    images.push({ name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw });
+  }
+  var notesOut = [];
+  if (totalNonExactMerges > 0) {
+    console.warn("[sfrd-obb-annotator] " + totalNonExactMerges + " multi-label line(s) shared a box only after rounding/reordering, not as exact text -- saving will normalize these.");
+    notesOut.push(totalNonExactMerges + " multi-label box(es) had reordered/rounded duplicate coordinates — merged and will be written back out consistently on save.");
+  }
+  if (!baseNames.length) baseNames.push("object");
+  var refPath = ctx.classesEntry ? ctx.classesEntry.name : ctx.imageEntries[0].path;
+  return { projectName: refPath.split("/")[0], classNames: baseNames, images: images, matchFuncs: {}, notes: notesOut };
+}
+
+/* ---- VRDU zip (main/dataset.jsonl + main/meta.json + images) --------------------------------
+ * Reads the extended mentions written by saveVrduZip ([text, bbox, segments, obb, empty]) as well
+ * as plain VRDU ones ([text, bbox, segments]). Every dataset record needs a matching image file
+ * (same file name, or same name stem) somewhere in the zip; records without one are skipped,
+ * since the original corpus ships PDFs, which this tool cannot render. */
+async function readMaybeGzipText(entry, path) {
+  if (!/\.gz$/i.test(path)) return entry.async("string");
+  if (typeof DecompressionStream === "undefined") throw new Error(pickBaseName(path) + " is gzipped and this browser cannot decompress it — run `gzip -d` on it first.");
+  var buf = await entry.async("uint8array");
+  var stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
+  return new Response(stream).text();
+}
+
+async function parseVrduProject(ctx) {
+  var matchFuncs = {}, classNames = [];
+  function classIdx(name) {
+    var i = classNames.indexOf(name);
+    if (i < 0) { classNames.push(name); i = classNames.length - 1; }
+    return i;
+  }
+  if (ctx.metaEntry) {
+    try {
+      var meta = JSON.parse(await ctx.metaEntry.async("string"));
+      var mf = (meta && meta.entity_name_to_match_func) || {};
+      Object.keys(mf).forEach(function (n) { classIdx(n); matchFuncs[n] = mf[n]; });
+      Object.keys((meta && meta.entity_appearance_pattern) || {}).forEach(classIdx);
+    } catch (e) { console.warn("[sfrd-obb-annotator] meta.json is not valid JSON -- ignored", e); }
+  }
+
+  var imgByName = {}, imgByStem = {};
+  ctx.allImageEntries.forEach(function (ie) {
+    if (!imgByName[ie.name]) imgByName[ie.name] = ie;
+    var st = ie.name.replace(/\.[^.]+$/, "");
+    if (!imgByStem[st]) imgByStem[st] = ie;
+  });
+
+  var text = await readMaybeGzipText(ctx.datasetEntry.entry, ctx.datasetEntry.path);
+  var lines = text.split(/\r\n|\n|\r/);
+  var images = [], noImage = 0, otherPage = 0, badMentions = 0, used = new Set();
+
+  function mentionToRaw(m, labelIdx, liIdx) {
+    if (!Array.isArray(m)) { badMentions++; return null; }
+    var quad = null;
+    if (Array.isArray(m[3]) && m[3].length === 9) quad = m[3];          // extended: obb field
+    else if (Array.isArray(m[1]) && m[1].length === 9) quad = m[1];     // obb given in place of bbox
+    var page, pts;
+    if (quad) {
+      page = quad[0];
+      pts = quad.slice(1, 9).map(Number);
+    } else if (Array.isArray(m[1]) && m[1].length === 5) {
+      var b = m[1].map(Number);
+      page = b[0];
+      pts = [b[1], b[2], b[3], b[2], b[3], b[4], b[1], b[4]];
+    } else { badMentions++; return null; }
+    if (pts.some(function (v) { return !isFinite(v); })) { badMentions++; return null; }
+    if (page !== 0) { otherPage++; return null; }
+    return {
+      pts: pts, label: labelIdx, li: liIdx,
+      empty: m[4] === true,
+      text: typeof m[0] === "string" ? m[0] : ""
+    };
+  }
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line) continue;
+    var rec;
+    try { rec = JSON.parse(line); } catch (e) { console.warn("[sfrd-obb-annotator] dataset line " + (i + 1) + " is not valid JSON -- skipped"); continue; }
+    if (!rec || typeof rec.filename !== "string") continue;
+    var base = pickBaseName(rec.filename);
+    var ie = imgByName[base] || imgByStem[base.replace(/\.[^.]+$/, "")];
+    if (!ie || used.has(ie)) { noImage++; continue; }
+    used.add(ie);
+
+    var raws = [], liCounter = 0;
+    (rec.annotations || []).forEach(function (a) {
+      if (!Array.isArray(a) || a.length < 2 || !Array.isArray(a[1])) return;
+      if (typeof a[0] === "string") {
+        var ci = classIdx(a[0]);
+        a[1].forEach(function (m) { var r = mentionToRaw(m, ci, null); if (r) raws.push(r); });
+      } else if (Array.isArray(a[0])) {
+        var names = a[0], liIdx = liCounter++;
+        a[1].forEach(function (group) {
+          if (!Array.isArray(group)) return;
+          group.forEach(function (m, j) {
+            if (typeof names[j] !== "string") { badMentions++; return; }
+            var r = mentionToRaw(m, classIdx(names[j]), liIdx);
+            if (r) raws.push(r);
+          });
+        });
       }
     });
 
-    if (!imageEntries.length) throw new Error("No files found under images/ in the zip.");
-    console.log("[yolo-obb-editor] found", imageEntries.length, "image(s),", labelEntries.length, "label file(s), classes.txt:", !!classesEntry);
-
-    // project name = top folder of classes.txt or first image
-    var refPath = classesEntry ? classesEntry.name : imageEntries[0].path;
-    var topFolder = refPath.split("/")[0];
-    state.projectName = topFolder || "annotations";
-
-    // classes.txt
-    var classNames = [];
-    if (classesEntry) {
-      var txt = await classesEntry.async("string");
-      classNames = txt.split(/\r\n|\n|\r/).filter(function (l, idx, arr) {
-        return !(l === "" && idx === arr.length - 1);
-      });
-    }
-
-    // labels map by base name (without extension)
-    var labelByStem = {};
-    labelEntries.forEach(function (le) { labelByStem[le.name] = le; });
-
-    updateLoading("Parsing labels\u2026");
-    var images = [];
-    var maxClassSeen = classNames.length - 1;
-    var totalNonExactMerges = 0;
-
-    for (var i = 0; i < imageEntries.length; i++) {
-      var ie = imageEntries[i];
-      var stem = ie.name.replace(/\.[^.]+$/, "");
-      var boxesRaw = [];
-      var le = labelByStem[stem];
-      if (le) {
-        var ltxt = await le.entry.async("string");
-        var parsed = parseLabelText(ltxt);
-        boxesRaw = parsed.boxes;
-        totalNonExactMerges += parsed.nonExactMerges;
+    // a multi-labeled box is written as one mention per label: merge identical geometry back
+    var groups = new Map(), boxesRaw = [];
+    raws.forEach(function (r) {
+      var key = canonicalPolyKey(r.pts) + "#" + (r.li == null ? "-" : r.li) + "#" + (r.empty ? 1 : 0);
+      var g = groups.get(key);
+      if (!g) {
+        g = { pts: new Float64Array(r.pts), labels: [], li: r.li, empty: r.empty, text: r.text };
+        groups.set(key, g);
+        boxesRaw.push(g);
       }
-      images.push({
-        name: ie.name,
-        path: ie.path,
-        width: 0, height: 0,
-        blob: null, url: null,
-        boxesRaw: boxesRaw,
-        boxes: null,
-        nextBoxId: 1,
-        _entry: ie.entry
-      });
-      boxesRaw.forEach(function (b) {
-        b.labels.forEach(function (c) { if (c > maxClassSeen) maxClassSeen = c; });
-      });
-    }
-    if (totalNonExactMerges > 0) {
-      console.warn("[yolo-obb-editor] " + totalNonExactMerges + " multi-label line(s) shared a box only after rounding/reordering, not as exact text -- saving will normalize these.");
-    }
+      if (g.labels.indexOf(r.label) === -1) g.labels.push(r.label);
+      if (!g.text && r.text) g.text = r.text;
+    });
+    images.push({ name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw });
+  }
 
-    // ensure classes array covers every seen id
-    for (var c = classNames.length; c <= maxClassSeen; c++) classNames.push("class_" + c);
-    if (classNames.length === 0) classNames.push("object");
-    console.log("[yolo-obb-editor] labels parsed for all images, class count:", classNames.length);
+  var notesOut = [];
+  if (noImage) notesOut.push(noImage + " document(s) in dataset.jsonl had no matching image file in the zip and were skipped (PDFs are not supported — add page images).");
+  if (otherPage) notesOut.push(otherPage + " annotation(s) on pages other than the first were skipped (one image per document).");
+  if (badMentions) notesOut.push(badMentions + " malformed annotation(s) were skipped.");
+  if (!images.length) throw new Error("dataset.jsonl has no documents with a matching image file in the zip.");
+  if (!classNames.length) classNames.push("object");
+  return {
+    projectName: ctx.datasetEntry.path.split("/")[0] || "annotations",
+    classNames: classNames, images: images, matchFuncs: matchFuncs, notes: notesOut
+  };
+}
+
+async function loadZipFile(file) {
+  console.log("[sfrd-obb-annotator] loadZipFile start:", file.name, file.size, "bytes");
+  showLoading("Reading zip…", file.name);
+  try {
+    var zip = await JSZip.loadAsync(file);
+    console.log("[sfrd-obb-annotator] zip opened, entry count:", Object.keys(zip.files).length);
+    var files = zip.files;
+    var ctx = {
+      classesEntry: null, notesEntry: null, datasetEntry: null, metaEntry: null,
+      labelEntries: [],    // {path, name, entry}
+      imageEntries: [],    // {path, name, entry}   images under images/
+      allImageEntries: []  // {path, name, entry}   images anywhere
+    };
+
+    Object.keys(files).forEach(function (path) {
+      var f = files[path];
+      if (f.dir || /(^|\/)__MACOSX\//.test(path)) return;
+      var base = pickBaseName(path);
+      if (base === "classes.txt") ctx.classesEntry = f;
+      else if (base === "notes.json") ctx.notesEntry = f;
+      else if (base === "meta.json") ctx.metaEntry = f;
+      else if (base === "dataset.jsonl" || base === "dataset.jsonl.gz") {
+        if (!ctx.datasetEntry || /\.gz$/.test(ctx.datasetEntry.path)) ctx.datasetEntry = { path: path, entry: f };
+      } else if (/\/labels\//.test("/" + path) && base.toLowerCase().endsWith(".txt")) {
+        ctx.labelEntries.push({ path: path, name: base.replace(/\.txt$/i, ""), entry: f });
+      } else if (/\.(jpe?g|png|bmp|webp|gif)$/i.test(base)) {
+        var rec = { path: path, name: base, entry: f };
+        ctx.allImageEntries.push(rec);
+        if (/\/images\//.test("/" + path)) ctx.imageEntries.push(rec);
+      }
+    });
+
+    var kind = ctx.datasetEntry ? "VRDU" : "SfRD-OBB";
+    if (!ctx.datasetEntry && !ctx.imageEntries.length) throw new Error("No files found under images/ in the zip (and no VRDU dataset.jsonl).");
+    console.log("[sfrd-obb-annotator] format:", kind, "| images:", ctx.allImageEntries.length, "| label files:", ctx.labelEntries.length);
+
+    updateLoading("Parsing labels…");
+    var parsed = ctx.datasetEntry ? await parseVrduProject(ctx) : await parseSfrdObbProject(ctx);
+    var images = parsed.images.map(function (p) {
+      return { name: p.name, path: p.path, width: 0, height: 0, blob: null, url: null,
+               boxesRaw: p.boxesRaw, boxes: null, nextBoxId: 1, lineItems: [], nextLiId: 1, _entry: p._entry };
+    });
+    state.projectName = parsed.projectName || "annotations";
+    var classNames = parsed.classNames;
+    console.log("[sfrd-obb-annotator] labels parsed for all images, class count:", classNames.length);
 
     // load image blobs + dimensions (need dims to convert normalized coords)
-    updateLoading("Decoding images\u2026", "0 / " + images.length);
+    updateLoading("Decoding images…", "0 / " + images.length);
     var CONC = 4;
     var idx = 0;
     var IMG_DECODE_TIMEOUT_MS = 20000;
@@ -287,7 +527,7 @@ async function loadZipFile(file) {
         var timer = setTimeout(function () {
           if (settled) return;
           settled = true;
-          console.warn("[yolo-obb-editor] Timed out waiting for browser to decode image dimensions:", im.name, "- falling back to 1000x1000. The image will likely still display, but coordinate scaling may be off until this is investigated.");
+          console.warn("[sfrd-obb-annotator] Timed out waiting for browser to decode image dimensions:", im.name, "- falling back to 1000x1000. The image will likely still display, but coordinate scaling may be off until this is investigated.");
           resolve({ w: 1000, h: 1000, failed: true });
         }, IMG_DECODE_TIMEOUT_MS);
         var img = new Image();
@@ -299,7 +539,7 @@ async function loadZipFile(file) {
         img.onerror = function (e) {
           if (settled) return;
           settled = true; clearTimeout(timer);
-          console.warn("[yolo-obb-editor] Browser could not decode image:", im.name, e);
+          console.warn("[sfrd-obb-annotator] Browser could not decode image:", im.name, e);
           resolve({ w: 1000, h: 1000, failed: true });
         };
         img.src = im.url;
@@ -311,44 +551,48 @@ async function loadZipFile(file) {
       while (idx < images.length) {
         var myIdx = idx++;
         var im = images[myIdx];
-        console.log("[yolo-obb-editor] decoding image " + (myIdx + 1) + "/" + images.length + ": " + im.name);
         await decodeOneImage(im);
-        updateLoading("Decoding images\u2026", (myIdx + 1) + " / " + images.length + "  (" + im.name + ")");
+        updateLoading("Decoding images…", (myIdx + 1) + " / " + images.length + "  (" + im.name + ")");
       }
     }
     var workers = [];
     for (var w = 0; w < CONC; w++) workers.push(worker());
     await Promise.all(workers);
-    console.log("[yolo-obb-editor] all images decoded");
+    console.log("[sfrd-obb-annotator] all images decoded");
     var failedImgs = images.filter(function (im) { return im._decodeFailed; }).map(function (im) { return im.name; });
     if (failedImgs.length) {
       toast("Could not read pixel dimensions for: " + failedImgs.join(", ") + ". Boxes may be misaligned on those images.", "err");
     }
 
-    // Build the class list FIRST, so we have a raw-file-position -> internal cid
-    // mapping ready before we touch any box. (Box labels parsed from the .txt files
-    // are 0-based POSITIONS in classes.txt, e.g. "7 x1 y1 ..." means "class at
-    // position 7" -- they are NOT the same id-space as our internal `cid`s, which
-    // are an arbitrary incrementing counter used so class renames/reorders/deletes
-    // never require rewriting every box. Every box label must be translated
-    // through this table exactly once, right here.)
-    state.classes = classNames.map(function (name, i) { return { cid: uid(), name: name, _origIndex: i }; });
+    // Build the class list FIRST, so we have a parsed-class-index -> internal cid mapping ready
+    // before we touch any box. (Parsed box labels are 0-based positions in classNames -- NOT the
+    // same id-space as our internal `cid`s, which are an arbitrary incrementing counter used so
+    // class renames/reorders/deletes never require rewriting every box. Every box label must be
+    // translated through this table exactly once, right here.)
+    state.classes = classNames.map(function (name) { return { cid: uid(), name: name }; });
     var posToCid = state.classes.map(function (c) { return c.cid; });
 
-    // finalize boxes with ids, translating raw file positions -> internal cids
+    // finalize boxes with ids, translating positions -> cids and line-item indices -> line item ids
     images.forEach(function (im) {
+      var liIdxToId = new Map();
+      im.boxesRaw.forEach(function (b) { if (b.li != null) liIdxToId.set(b.li, null); });
+      Array.from(liIdxToId.keys()).sort(function (a, z) { return a - z; }).forEach(function (k) {
+        var id = im.nextLiId++;
+        liIdxToId.set(k, id);
+        im.lineItems.push(id);
+      });
       var boxes = [];
       im.boxesRaw.forEach(function (b) {
         var mappedLabels = [];
         b.labels.forEach(function (pos) {
           var cid = posToCid[pos];
           if (cid !== undefined) mappedLabels.push(cid);
-          else console.warn("[yolo-obb-editor] label references unknown class position " + pos + " in " + im.name + " -- dropped");
+          else console.warn("[sfrd-obb-annotator] label references unknown class position " + pos + " in " + im.name + " -- dropped");
         });
-        mappedLabels.sort(function (a, z) { return a - z; }); // cid order == file position order (see posToCid)
-        var box = { id: im.nextBoxId++, pts: b.pts, labels: mappedLabels };
-        recomputeBBox(box);
-        boxes.push(box);
+        mappedLabels.sort(function (a, z) { return a - z; }); // cid order == class position order (see posToCid)
+        boxes.push(makeBox(im, b.pts, mappedLabels, {
+          li: b.li != null ? liIdxToId.get(b.li) : null, empty: b.empty, text: b.text
+        }));
       });
       im.boxes = boxes;
       delete im.boxesRaw;
@@ -358,18 +602,21 @@ async function loadZipFile(file) {
     // commit to state
     state.classVisible = {};
     state.classes.forEach(function (c) { state.classVisible[c.cid] = true; });
+    state.vrduMatchFuncs = parsed.matchFuncs || {};
     state.images = images;
     state.currentImageIndex = -1; // switchToImage(0) below (via onProjectLoaded) performs the real init
     state.selection = new Set();
     state.history = []; state.future = [];
     state.loaded = true;
     state.dirty = false;
+    if (ctx.datasetEntry) setSaveFormat("vrdu");
+    else setSaveFormat("sfrd");
 
     hideLoading();
-    toast("Loaded " + images.length + " image(s), " + state.classes.length + " classes.", "ok");
-    if (totalNonExactMerges > 0) {
-      toast(totalNonExactMerges + " multi-label box(es) had reordered/rounded duplicate coordinates \u2014 merged and will be written back out consistently on save.", "ok");
-    }
+    var nLi = images.reduce(function (s, im) { return s + im.lineItems.length; }, 0);
+    toast("Loaded " + kind + " project: " + images.length + " image(s), " + state.classes.length + " classes" +
+      (nLi ? ", " + nLi + " line item(s)" : "") + ".", "ok");
+    parsed.notes.forEach(function (n) { toast(n, /skipped/.test(n) ? "err" : "ok"); });
     onProjectLoaded();
   } catch (err) {
     hideLoading();
@@ -381,58 +628,207 @@ async function loadZipFile(file) {
 /* ----------------------------------------------------------------- *
  *  ZIP EXPORT
  * ----------------------------------------------------------------- */
+function setSaveFormat(fmtName) {
+  state.saveFormat = fmtName === "vrdu" ? "vrdu" : "sfrd";
+  if (dom.saveFormat) dom.saveFormat.value = state.saveFormat;
+}
+
 async function saveZip() {
   if (!state.loaded) return;
-  showLoading("Building zip\u2026");
+  if (state.saveFormat === "vrdu") return saveVrduZip();
+  return saveSfrdObbZip();
+}
+
+async function finishZipDownload(zip, filename) {
+  var blob = await zip.generateAsync({ type: "blob" }, function (meta) {
+    updateLoading("Compressing…", meta.percent.toFixed(0) + "%");
+  });
+  var a = document.createElement("a");
+  var url = URL.createObjectURL(blob);
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+  state.dirty = false;
+  hideLoading();
+  toast("Saved " + filename, "ok");
+}
+
+function numR(x) { return Math.round(x * 1e8) / 1e8; }
+
+async function saveSfrdObbZip() {
+  showLoading("Building SfRD-OBB zip…");
   try {
     var zip = new JSZip();
     var root = zip.folder(state.projectName || "annotations");
     var imgFolder = root.folder("images");
     var lblFolder = root.folder("labels");
 
-    // classes.txt
-    var classesTxt = state.classes.map(function (c) { return c.name; }).join("\n") + "\n";
-    root.file("classes.txt", classesTxt);
+    // Collapsed line-item classes are appended after the regular classes (whose positions stay
+    // exactly as in the class list): for every class used inside a line item anywhere in the
+    // project, <name>_0 .. <name>_<N-1>, N = the most line items on any one image.
+    var maxLi = 0, liCids = new Set();
+    state.images.forEach(function (im) {
+      var eff = effectiveLineItems(im);
+      if (eff.length > maxLi) maxLi = eff.length;
+      eff.forEach(function (li) { li.boxes.forEach(function (b) { b.labels.forEach(function (cid) { liCids.add(cid); }); }); });
+    });
+    var names = state.classes.map(function (c) { return c.name; });
+    var collapsedPos = {}, liClassMeta = {};
+    state.classes.forEach(function (c, ci) {
+      if (!liCids.has(c.cid)) return;
+      for (var k = 0; k < maxLi; k++) {
+        var pos = names.length;
+        names.push(c.name + "_" + k);
+        collapsedPos[c.cid + ":" + k] = pos;
+        liClassMeta[pos] = { base: c.name, base_index: ci, line_item: k };
+      }
+    });
+    var clash = names.filter(function (n, i) { return names.indexOf(n) !== i; });
+    if (clash.length) toast("Class name clash after numbering line items: " + clash.slice(0, 4).join(", ") + " — notes.json still tells them apart.", "err");
 
-    // notes.json
-    var notes = {
-      categories: state.classes.map(function (c, i) { return { id: String(i), name: c.name }; }),
-      info: { year: new Date().getFullYear(), version: "1.0", contributor: "YOLO-OBB Editor" }
-    };
-    root.file("notes.json", JSON.stringify(notes, null, 2));
+    root.file("classes.txt", names.join("\n") + "\n");
 
+    var perImage = {};
     for (var i = 0; i < state.images.length; i++) {
       var im = state.images[i];
-      updateLoading("Building zip\u2026", "image " + (i + 1) + " / " + state.images.length);
+      updateLoading("Building SfRD-OBB zip…", "image " + (i + 1) + " / " + state.images.length);
       if (im.blob) imgFolder.file(im.name, im.blob, { compression: "STORE" });
-      var lines = [];
+      var idxMap = lineItemIndexMap(im);
+      var lines = [], emptyLines = [], texts = {};
       im.boxes.forEach(function (box) {
         if (!box.labels.length) return;
         var coordStr = "";
         for (var k = 0; k < 8; k++) coordStr += " " + fmt(box.pts[k]);
+        var liIdx = box.li != null ? idxMap.get(box.li) : undefined;
+        var first = true;
         box.labels.forEach(function (cid) {
-          var pos = classPos(cid);
-          if (pos < 0) return;
+          var pos = liIdx !== undefined ? collapsedPos[cid + ":" + liIdx] : classPos(cid);
+          if (pos === undefined || pos < 0) return;
+          var ln = lines.length;
           lines.push(pos + coordStr);
+          if (box.empty) emptyLines.push(ln);
+          if (first && box.text) texts[ln] = box.text;
+          first = false;
         });
       });
       lblFolder.file(im.name.replace(/\.[^.]+$/, "") + ".txt", lines.join("\n") + (lines.length ? "\n" : ""));
+      if (emptyLines.length || Object.keys(texts).length) {
+        var rec = {};
+        if (emptyLines.length) rec.empty_lines = emptyLines;
+        if (Object.keys(texts).length) rec.text = texts;
+        perImage[im.name] = rec;
+      }
     }
 
-    var blob = await zip.generateAsync({ type: "blob" }, function (meta) {
-      updateLoading("Compressing\u2026", meta.percent.toFixed(0) + "%");
-    });
-    var a = document.createElement("a");
-    var url = URL.createObjectURL(blob);
-    a.href = url;
-    a.download = (state.projectName || "annotations") + "_edited.zip";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-    state.dirty = false;
+    var notes = {
+      categories: names.map(function (n, idx) { return { id: String(idx), name: n }; }),
+      info: { year: new Date().getFullYear(), version: "1.0", contributor: "SfRD OBB Annotator" },
+      sfrd: {
+        format: "sfrd-obb", version: 1,
+        // collapsed class position -> {base class name, its position, line-item index}
+        line_item_classes: liClassMeta,
+        // per image: label-file line numbers (0-based) of empty fields, and box texts by line number
+        images: perImage
+      }
+    };
+    root.file("notes.json", JSON.stringify(notes, null, 2));
+
+    await finishZipDownload(zip, (state.projectName || "annotations") + "_sfrd-obb.zip");
+  } catch (err) {
     hideLoading();
-    toast("Saved " + a.download, "ok");
+    console.error(err);
+    toast("Failed to save zip: " + err.message, "err");
+  }
+}
+
+// One VRDU mention, extended: [text, bbox, segments, obb, empty]
+//   bbox = [page, xmin, ymin, xmax, ymax]            (5 items -- the axis-aligned box enclosing the OBB)
+//   obb  = [page, x1, y1, x2, y2, x3, y3, x4, y4]    (9 items -- corners in the same order as SfRD-OBB)
+// Coordinates are normalized to 0-1 like VRDU's. Tools that only know VRDU read [0], [1], [2].
+function vrduMention(b) {
+  var p = b.pts, bb = b.bbox;
+  var obb = [0];
+  for (var k = 0; k < 8; k++) obb.push(numR(p[k]));
+  return [b.text || "", [0, numR(bb[0]), numR(bb[1]), numR(bb[2]), numR(bb[3])], [], obb, !!b.empty];
+}
+
+async function saveVrduZip() {
+  showLoading("Building VRDU zip…");
+  try {
+    var zip = new JSZip();
+    var root = zip.folder(state.projectName || "annotations");
+    var main = root.folder("main");
+    var imgFolder = main.folder("images");
+    var liCids = new Set(), regularCids = new Set();
+    var out = [];
+    for (var i = 0; i < state.images.length; i++) {
+      var im = state.images[i];
+      updateLoading("Building VRDU zip…", "image " + (i + 1) + " / " + state.images.length);
+      if (im.blob) imgFolder.file(im.name, im.blob, { compression: "STORE" });
+      im.boxes.forEach(recomputeBBox);
+      var eff = effectiveLineItems(im);
+      var inLi = new Set();
+      eff.forEach(function (li) { li.boxes.forEach(function (b) { inLi.add(b); }); });
+      var anns = [];
+      // regular (unrepeated) fields: one entry per class, every mention of it
+      state.classes.forEach(function (c) {
+        var ms = [];
+        im.boxes.forEach(function (b) {
+          if (inLi.has(b) || b.labels.indexOf(c.cid) === -1) return;
+          ms.push(vrduMention(b));
+        });
+        if (ms.length) { anns.push([c.name, ms]); regularCids.add(c.cid); }
+      });
+      // line items, in order: [[field names], [[one mention per field name]]]
+      eff.forEach(function (li) {
+        var fnames = [], ms = [];
+        state.classes.forEach(function (c) {
+          li.boxes.forEach(function (b) {
+            if (b.labels.indexOf(c.cid) === -1) return;
+            fnames.push(c.name);
+            ms.push(vrduMention(b));
+            liCids.add(c.cid);
+          });
+        });
+        if (fnames.length) anns.push([fnames, [ms]]);
+      });
+      out.push(JSON.stringify({
+        filename: im.name,
+        file_path: "./images/" + im.name,
+        ocr: {
+          text: "",
+          pages: [{ page_id: 0, dimension: { width: im.width, height: im.height }, segment: [0, 0],
+                    tokens: [], lines: [], paragraphs: [], blocks: [] }]
+        },
+        annotations: anns
+      }));
+    }
+    main.file("dataset.jsonl", out.join("\n") + (out.length ? "\n" : ""));
+
+    var matchFn = {}, pattern = {};
+    state.classes.forEach(function (c) {
+      matchFn[c.name] = state.vrduMatchFuncs[c.name] || "GeneralStringMatch";
+      pattern[c.name] = liCids.has(c.cid) ? "line_item" : "unrepeated";
+    });
+    var mixed = state.classes.filter(function (c) { return liCids.has(c.cid) && regularCids.has(c.cid); });
+    if (mixed.length) toast("Used both inside and outside line items: " + mixed.map(function (c) { return c.name; }).join(", ") + " — marked as line_item in meta.json.", "err");
+    main.file("meta.json", JSON.stringify({
+      dataset_name: state.projectName || "annotations",
+      entity_name_to_match_func: matchFn,
+      entity_appearance_pattern: pattern,
+      sfrd_extensions: {
+        version: 1,
+        mention_fields: ["text", "bbox", "segments", "obb", "empty"],
+        bbox: "[page, xmin, ymin, xmax, ymax] normalized; axis-aligned box enclosing the obb",
+        obb: "[page, x1, y1, x2, y2, x3, y3, x4, y4] normalized; the oriented box corners",
+        empty: "true when the field exists in the layout but holds no value"
+      }
+    }, null, 2));
+
+    await finishZipDownload(zip, (state.projectName || "annotations") + "_vrdu.zip");
   } catch (err) {
     hideLoading();
     console.error(err);
@@ -453,7 +849,9 @@ async function saveZip() {
  *  no binary data). Zip import/export remains the portable, primary
  *  save mechanism; this is purely a local crash/reload safety net.
  * ----------------------------------------------------------------- */
-var IDB_NAME = "yolo_obb_editor_db";
+var IDB_NAME = "sfrd_obb_annotator_db";
+// backups written by earlier versions of the app (before the rename) are moved over on first open
+var LEGACY_IDB_NAME = "yolo_obb_editor_db";
 var IDB_VERSION = 1;
 var idbOpenPromise = null;
 var AUTOSAVE_ENABLED = !!(typeof window !== "undefined" && window.indexedDB);
@@ -468,7 +866,12 @@ function openIDB() {
       if (!db.objectStoreNames.contains("images")) db.createObjectStore("images", { keyPath: "name" });
       if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta", { keyPath: "key" });
     };
-    req.onsuccess = function (e) { resolve(e.target.result); };
+    req.onsuccess = function (e) {
+      var db = e.target.result;
+      var mig = window.SfrdIdbMigrate ? window.SfrdIdbMigrate.migrateInto(LEGACY_IDB_NAME, db) : Promise.resolve();
+      mig.catch(function (err) { console.warn("[sfrd-obb-annotator] legacy backup migration failed:", err); })
+        .then(function () { resolve(db); });
+    };
     req.onerror = function (e) { reject((e.target && e.target.error) || new Error("IndexedDB open failed")); };
   });
   return idbOpenPromise;
@@ -558,12 +961,19 @@ async function runAutosave(full) {
         if (!currentNames[storedKeys[s]]) await idbDelete("images", storedKeys[s]);
       }
     }
-    var perImageBoxes = {}, perImageNextBoxId = {}, imageOrder = [];
+    var perImageBoxes = {}, perImageNextBoxId = {}, perImageLineItems = {}, perImageNextLiId = {}, imageOrder = [];
     state.images.forEach(function (imm) {
       imageOrder.push(imm.name);
       perImageNextBoxId[imm.name] = imm.nextBoxId;
+      perImageNextLiId[imm.name] = imm.nextLiId || 1;
+      // keep only line items that still have boxes (stale ids only matter for in-session undo)
+      perImageLineItems[imm.name] = effectiveLineItems(imm).map(function (li) { return li.id; });
       perImageBoxes[imm.name] = imm.boxes.map(function (b) {
-        return { id: b.id, pts: Array.prototype.slice.call(b.pts), labels: b.labels.slice() };
+        var r = { id: b.id, pts: Array.prototype.slice.call(b.pts), labels: b.labels.slice() };
+        if (b.li != null) r.li = b.li;
+        if (b.empty) r.empty = true;
+        if (b.text) r.text = b.text;
+        return r;
       });
     });
     await idbPut("meta", {
@@ -576,11 +986,16 @@ async function runAutosave(full) {
       imageOrder: imageOrder,
       perImageBoxes: perImageBoxes,
       perImageNextBoxId: perImageNextBoxId,
+      perImageLineItems: perImageLineItems,
+      perImageNextLiId: perImageNextLiId,
+      saveFormat: state.saveFormat,
+      vrduMatchFuncs: state.vrduMatchFuncs,
+      schema: 2,
       savedAt: Date.now()
     });
     setAutosaveStatus("Backed up " + new Date().toLocaleTimeString());
   } catch (err) {
-    console.warn("[yolo-obb-editor] autosave failed:", err);
+    console.warn("[sfrd-obb-annotator] autosave failed:", err);
     var quota = err && (err.name === "QuotaExceededError" || /quota/i.test(err.message || ""));
     setAutosaveStatus(quota ? "Browser storage full" : "Backup unavailable");
     if (!quota) AUTOSAVE_ENABLED = false; // don't keep retrying a broken environment forever
@@ -593,7 +1008,7 @@ async function clearAllPersistence() {
     await idbClear("meta");
     setAutosaveStatus("");
   } catch (err) {
-    console.warn("[yolo-obb-editor] failed to clear browser storage:", err);
+    console.warn("[sfrd-obb-annotator] failed to clear browser storage:", err);
   }
 }
 
@@ -604,7 +1019,7 @@ async function checkForAutosavedProject() {
     var meta = await idbGet("meta", "current");
     if (meta && meta.imageOrder) showRestoreBanner(meta);
   } catch (err) {
-    console.warn("[yolo-obb-editor] could not check for an autosaved project:", err);
+    console.warn("[sfrd-obb-annotator] could not check for an autosaved project:", err);
     AUTOSAVE_ENABLED = false;
   }
 }
@@ -628,18 +1043,26 @@ async function restoreAutosavedProject() {
     for (var i = 0; i < meta.imageOrder.length; i++) {
       var name = meta.imageOrder[i];
       var rec = await idbGet("images", name);
-      if (!rec) { console.warn("[yolo-obb-editor] missing stored image data for", name, "-- skipped"); continue; }
+      if (!rec) { console.warn("[sfrd-obb-annotator] missing stored image data for", name, "-- skipped"); continue; }
       var url = URL.createObjectURL(rec.blob);
       var boxesRaw = meta.perImageBoxes[name] || [];
+      // older backups (schema 1) have no li/empty/text -- they default to regular, non-empty boxes
       var boxes = boxesRaw.map(function (b) {
-        return { id: b.id, pts: new Float64Array(b.pts), labels: b.labels.slice() };
+        return {
+          id: b.id, pts: new Float64Array(b.pts), labels: b.labels.slice(),
+          li: b.li != null ? b.li : null, empty: !!b.empty, text: typeof b.text === "string" ? b.text : ""
+        };
       });
       boxes.forEach(recomputeBBox);
-      images.push({
+      var rimg = {
         name: name, path: name, width: rec.width, height: rec.height,
         blob: rec.blob, url: url, boxes: boxes,
-        nextBoxId: (meta.perImageNextBoxId && meta.perImageNextBoxId[name]) || 1
-      });
+        nextBoxId: (meta.perImageNextBoxId && meta.perImageNextBoxId[name]) || 1,
+        lineItems: ((meta.perImageLineItems && meta.perImageLineItems[name]) || []).slice(),
+        nextLiId: (meta.perImageNextLiId && meta.perImageNextLiId[name]) || 1
+      };
+      ensureImageLineItemFields(rimg);
+      images.push(rimg);
     }
     state.classes = (meta.classes || []).map(function (c) { return { cid: c.cid, name: c.name }; });
     if (!state.classes.length) state.classes = [{ cid: uid(), name: "object" }];
@@ -648,6 +1071,8 @@ async function restoreAutosavedProject() {
     uid._n = Math.max(uid._n || 0, meta.uidCounter || 0);
     state.images = images;
     state.projectName = meta.projectName || "annotations";
+    state.vrduMatchFuncs = meta.vrduMatchFuncs || {};
+    setSaveFormat(meta.saveFormat || "sfrd");
     state.currentImageIndex = -1;
     state.selection = new Set();
     state.history = []; state.future = [];
@@ -701,6 +1126,12 @@ function syncHistoryButtons() {
 }
 function afterDataChange() {
   state.dirty = true;
+  // drop selected ids whose boxes no longer exist (e.g. after undoing an add/duplicate)
+  var cur = currentImage();
+  if (cur && state.selection.size) {
+    var alive = new Set(cur.boxes.map(function (b) { return b.id; }));
+    state.selection.forEach(function (id) { if (!alive.has(id)) state.selection.delete(id); });
+  }
   rebuildBoxIndexCache();
   requestRedraw();
   syncSelectionPanels();
@@ -844,6 +1275,7 @@ function drawOverlay() {
 
   // group by color (first visible label's color, or grey if all-hidden-but-shown-anyway)
   var byColor = new Map(); // colorHex -> array of box
+  var emptyByColor = new Map(); // same, for boxes flagged "empty" (drawn dashed)
   var visibleCount = 0, culledCount = 0, hiddenCount = 0;
   var visList = [];
   var byCombo = new Map(); // label-combo key -> { cids, boxes } (only when colorByLabels)
@@ -871,7 +1303,13 @@ function drawOverlay() {
       var carr = byCombo.get(ckey);
       if (!carr) { carr = { cids: vl, boxes: [] }; byCombo.set(ckey, carr); }
       carr.boxes.push(box);
-      if (vl.length > 1) continue; // striped outline is drawn in its own pass
+      if (vl.length > 1 && !box.empty) continue; // striped outline is drawn in its own pass
+    }
+    if (box.empty) {
+      var earr = emptyByColor.get(color);
+      if (!earr) { earr = []; emptyByColor.set(color, earr); }
+      earr.push(box);
+      continue;
     }
     arr.push(box);
   }
@@ -937,6 +1375,35 @@ function drawOverlay() {
     // subtle fill for multi-label boxes so they read differently at a glance
   });
 
+  // "empty" fields: dashed outline, plus an empty-set mark when the box is big enough on screen
+  if (emptyByColor.size) {
+    ctx.setLineDash([5, 4]);
+    emptyByColor.forEach(function (arr, color) {
+      ctx.beginPath();
+      for (var ie = 0; ie < arr.length; ie++) if (!sel.has(arr[ie].id)) addBoxPath(ctx, arr[ie], im, v);
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    ctx.font = "bold 15px system-ui, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    emptyByColor.forEach(function (arr, color) {
+      ctx.fillStyle = color;
+      for (var ie2 = 0; ie2 < arr.length; ie2++) {
+        var eb = arr[ie2].bbox;
+        var ea = worldToScreen(eb[0], eb[1], im), ez = worldToScreen(eb[2], eb[3], im);
+        if (ez[0] - ea[0] < 16 || ez[1] - ea[1] < 12) continue;
+        ctx.fillText("\u2205", (ea[0] + ez[0]) / 2, (ea[1] + ez[1]) / 2);
+      }
+    });
+    ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+  }
+
+  // line items: dashed outline around each line item's boxes, numbered with its export index
+  var liList = effectiveLineItems(im);
+  if (state.showLineItems && liList.length) drawLineItemHulls(ctx, im, v, liList, vx0, vy0, vx1, vy1);
+
   // multi-label hatch marker (small corner dot) -- only when reasonably zoomed in, and only for non-selected
   if (v.zoom > 0.35) {
     ctx.fillStyle = "rgba(255,255,255,0.85)";
@@ -1001,8 +1468,40 @@ function drawOverlay() {
     boxes.length + " boxes on image \u00b7 " + visibleCount + " shown" +
     (hiddenCount ? " \u00b7 " + hiddenCount + " class-hidden" : "") +
     (overlapCount ? " \u00b7 " + overlapCount + " overlapping" : "") +
+    (liList.length ? " \u00b7 " + liList.length + " line item" + (liList.length === 1 ? "" : "s") : "") +
     (sel.size ? " \u00b7 " + sel.size + " selected" : "") +
     cycleStatusText();
+}
+
+function drawLineItemHulls(ctx, im, v, liList, vx0, vy0, vx1, vy1) {
+  var pad = 3;
+  ctx.font = "600 11px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  liList.forEach(function (li) {
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    li.boxes.forEach(function (b) {
+      var bb = b.bbox;
+      if (bb[0] < minX) minX = bb[0]; if (bb[1] < minY) minY = bb[1];
+      if (bb[2] > maxX) maxX = bb[2]; if (bb[3] > maxY) maxY = bb[3];
+    });
+    if (maxX < vx0 || minX > vx1 || maxY < vy0 || minY > vy1) return;
+    var a = worldToScreen(minX, minY, im), z = worldToScreen(maxX, maxY, im);
+    var color = lineItemColor(li.index);
+    var x = a[0] - pad, y = a[1] - pad, w = z[0] - a[0] + pad * 2, h = z[1] - a[1] + pad * 2;
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = color;
+    ctx.strokeRect(x, y, w, h);
+    ctx.setLineDash([]);
+    var label = "#" + li.index;
+    var tw = ctx.measureText(label).width + 8;
+    var ly = y - 15 >= 0 ? y - 15 : y; // tag above the outline, or just inside when at the top edge
+    ctx.fillStyle = color;
+    ctx.fillRect(x, ly, tw, 15);
+    ctx.fillStyle = "#14161a";
+    ctx.fillText(label, x + 4, ly + 7.5);
+  });
+  ctx.textBaseline = "alphabetic";
 }
 
 var _colorCache = new Map();
@@ -1465,12 +1964,7 @@ function onPointerUp(evt) {
       var wNorm = x1 - x0, hNorm = y1 - y0;
       if (Math.abs(wNorm * im.width) > 3 && Math.abs(hNorm * im.height) > 3) {
         var defaultCid = state.classes.length ? state.classes[0].cid : null;
-        var box = {
-          id: im.nextBoxId++,
-          pts: new Float64Array([x0, y0, x1, y0, x1, y1, x0, y1]),
-          labels: defaultCid !== null ? [defaultCid] : []
-        };
-        recomputeBBox(box);
+        var box = makeBox(im, [x0, y0, x1, y0, x1, y1, x0, y1], defaultCid !== null ? [defaultCid] : []);
         im.boxes.push(box);
         var addedId = box.id;
         pushHistory({
@@ -1565,6 +2059,20 @@ function removeBoxById(im, id) {
   state.selection.delete(id);
 }
 
+// Double-click a box that belongs to a line item: select all of that line item's boxes
+// (Shift/Ctrl/Cmd: add them to the selection).
+function onDoubleClick(evt) {
+  if (!state.loaded || state.tool !== "select") return;
+  var im = currentImage();
+  if (!im) return;
+  var sxy = clientToViewport(evt);
+  var hits = findBoxesAtScreen(sxy[0], sxy[1]);
+  if (!hits.length) return;
+  var target = hits.filter(function (b) { return state.selection.has(b.id); })[0] || hits[0];
+  if (target.li == null) return;
+  selectLineItems([target.li], evt.shiftKey || evt.ctrlKey || evt.metaKey);
+}
+
 function onWheel(evt) {
   if (!state.loaded) return;
   evt.preventDefault();
@@ -1615,19 +2123,35 @@ function duplicateSelection() {
   if (!im || !state.selection.size) return;
   var offset = 0.01;
   var newBoxes = [];
+  var orderBefore = im.lineItems.slice(), nextLiBefore = im.nextLiId;
+  // Boxes that belong to a line item are copied into a NEW line item placed right after the
+  // original one (duplicate a table row, then drag the copy onto the next row).
+  var liClone = new Map(); // source line item id -> new line item id
+  im.boxes.forEach(function (b) {
+    if (!state.selection.has(b.id) || b.li == null || liClone.has(b.li)) return;
+    var nid = im.nextLiId++;
+    liClone.set(b.li, nid);
+    var at = im.lineItems.indexOf(b.li);
+    if (at < 0) im.lineItems.push(nid); else im.lineItems.splice(at + 1, 0, nid);
+  });
   im.boxes.forEach(function (b) {
     if (!state.selection.has(b.id)) return;
     var np = new Float64Array(8);
     for (var k = 0; k < 8; k += 2) { np[k] = b.pts[k] + offset; np[k + 1] = b.pts[k + 1] + offset; }
-    var nb = { id: im.nextBoxId++, pts: np, labels: b.labels.slice() };
-    recomputeBBox(nb);
-    newBoxes.push(nb);
+    newBoxes.push(makeBox(im, np, b.labels.slice(), { li: b.li != null ? liClone.get(b.li) : null, empty: b.empty, text: b.text }));
   });
+  var orderAfter = im.lineItems.slice(), nextLiAfter = im.nextLiId;
   newBoxes.forEach(function (nb) { im.boxes.push(nb); });
   var ids = newBoxes.map(function (b) { return b.id; });
   pushHistory({
-    undo: function () { im.boxes = im.boxes.filter(function (b) { return ids.indexOf(b.id) === -1; }); },
-    redo: function () { newBoxes.forEach(function (nb) { im.boxes.push(nb); }); }
+    undo: function () {
+      im.boxes = im.boxes.filter(function (b) { return ids.indexOf(b.id) === -1; });
+      im.lineItems = orderBefore.slice(); im.nextLiId = Math.max(im.nextLiId, nextLiBefore);
+    },
+    redo: function () {
+      newBoxes.forEach(function (nb) { im.boxes.push(nb); });
+      im.lineItems = orderAfter.slice(); im.nextLiId = Math.max(im.nextLiId, nextLiAfter);
+    }
   });
   state.selection = new Set(ids);
   afterDataChange();
@@ -1708,6 +2232,12 @@ function onKeyDown(evt) {
   if (evt.key === "b" || evt.key === "B") { setTool("draw"); return; }
   if (evt.key === "f" || evt.key === "F") { fitToWindow(); return; }
   if (evt.key === "o" || evt.key === "O") { setOverlapShading(!state.shadeOverlaps); return; }
+  if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "g" || evt.key === "G")) {
+    if (evt.shiftKey) removeSelectionFromLineItems(); else groupSelectionAsLineItem();
+    return;
+  }
+  if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "e" || evt.key === "E")) { toggleEmptyOnSelection(); return; }
+  if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "i" || evt.key === "I")) { setShowLineItems(!state.showLineItems); return; }
   if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "l" || evt.key === "L")) { setColorByLabels(!state.colorByLabels); return; }
   if (evt.key === "+" || evt.key === "=") { zoomBy(1.2); return; }
   if (evt.key === "-" || evt.key === "_") { zoomBy(1 / 1.2); return; }
@@ -1805,6 +2335,317 @@ function toggleLabelOnSelection(cid) {
 }
 
 /* ----------------------------------------------------------------- *
+ *  LINE ITEMS & FIELD FLAGS (empty / text)
+ *
+ *  A line item is a group of boxes on one image (e.g. one table row:
+ *  channel + description + dates + amount). Its position in the
+ *  image's line item order is the index used on export (VRDU line
+ *  item order; <field>_<index> classes in SfRD-OBB). All operations
+ *  work on the whole current selection and are undoable.
+ * ----------------------------------------------------------------- */
+function selectedBoxes(im) {
+  if (!im) return [];
+  return im.boxes.filter(function (b) { return state.selection.has(b.id); });
+}
+function liSnapshot(im, boxes) {
+  return { order: im.lineItems.slice(), boxes: boxes.map(function (b) { return [b, b.li, b.empty]; }) };
+}
+function liRestore(im, snap) {
+  im.lineItems = snap.order.slice();
+  snap.boxes.forEach(function (e) { e[0].li = e[1]; e[0].empty = e[2]; });
+}
+// Runs mutate() (which may change im.lineItems and li/empty of `boxes`) as one undo step.
+function commitLiChange(im, boxes, mutate) {
+  var before = liSnapshot(im, boxes);
+  if (mutate() === false) return false;
+  var after = liSnapshot(im, boxes);
+  pushHistory({
+    undo: function () { liRestore(im, before); },
+    redo: function () { liRestore(im, after); }
+  });
+  afterDataChange();
+  return true;
+}
+function boxesReadingKey(boxes) {
+  var minX = Infinity, minY = Infinity;
+  boxes.forEach(function (b) { if (b.bbox[0] < minX) minX = b.bbox[0]; if (b.bbox[1] < minY) minY = b.bbox[1]; });
+  return [minY, minX];
+}
+function readingCmp(ka, kb) {
+  if (Math.abs(ka[0] - kb[0]) > 0.004) return ka[0] - kb[0];
+  return ka[1] - kb[1];
+}
+// Puts the given effective order first, keeping any stale ids (from undo history) after it.
+function setLineItemOrder(im, orderIds) {
+  var set = new Set(orderIds);
+  im.lineItems = orderIds.concat(im.lineItems.filter(function (id) { return !set.has(id); }));
+}
+
+function groupSelectionAsLineItem() {
+  var im = currentImage();
+  var boxes = selectedBoxes(im).filter(function (b) { return b.labels.length; });
+  if (!boxes.length) { toast("Select the boxes (fields) of one line item first, then press G.", "err"); return; }
+  var newId = null;
+  commitLiChange(im, boxes, function () {
+    newId = im.nextLiId++;
+    boxes.forEach(function (b) { b.li = newId; });
+    // new line items are slotted in reading order (top-to-bottom) among the existing ones
+    var myKey = boxesReadingKey(boxes);
+    var eff = effectiveLineItems(im).filter(function (li) { return li.id !== newId; });
+    var order = eff.map(function (li) { return li.id; });
+    var at = order.length;
+    for (var i = 0; i < eff.length; i++) {
+      if (readingCmp(myKey, boxesReadingKey(eff[i].boxes)) < 0) { at = i; break; }
+    }
+    order.splice(at, 0, newId);
+    setLineItemOrder(im, order);
+  });
+  var idx = lineItemIndexMap(im).get(newId);
+  toast("Grouped " + boxes.length + " box(es) as line item #" + idx + ".", "ok");
+}
+
+function assignSelectionToLineItem(liId) {
+  var im = currentImage();
+  var boxes = selectedBoxes(im).filter(function (b) { return b.labels.length; });
+  if (!boxes.length) return;
+  if (boxes.every(function (b) { return b.li === liId; })) return;
+  commitLiChange(im, boxes, function () {
+    boxes.forEach(function (b) { b.li = liId; });
+    if (liId != null && im.lineItems.indexOf(liId) === -1) im.lineItems.push(liId);
+  });
+}
+
+function removeSelectionFromLineItems() {
+  var im = currentImage();
+  var boxes = selectedBoxes(im).filter(function (b) { return b.li != null; });
+  if (!boxes.length) { if (state.selection.size) toast("None of the selected boxes is in a line item."); return; }
+  commitLiChange(im, boxes, function () { boxes.forEach(function (b) { b.li = null; }); });
+  toast("Removed " + boxes.length + " box(es) from their line item.", "ok");
+}
+
+function emptyStateForSelection() {
+  var boxes = selectedBoxes(currentImage());
+  if (!boxes.length) return "none";
+  var n = boxes.filter(function (b) { return b.empty; }).length;
+  return n === 0 ? "none" : (n === boxes.length ? "all" : "some");
+}
+function toggleEmptyOnSelection() {
+  var im = currentImage();
+  var boxes = selectedBoxes(im);
+  if (!boxes.length) return;
+  var target = emptyStateForSelection() !== "all"; // like the label checklist: fill if not all set
+  commitLiChange(im, boxes, function () { boxes.forEach(function (b) { b.empty = target; }); });
+}
+
+function setBoxText(im, box, text) {
+  var before = box.text || "";
+  if (before === text) return;
+  box.text = text;
+  pushHistory({
+    undo: function () { box.text = before; },
+    redo: function () { box.text = text; }
+  });
+  afterDataChange();
+}
+
+function moveLineItem(index, delta) {
+  var im = currentImage();
+  if (!im) return;
+  var eff = effectiveLineItems(im);
+  var j = index + delta;
+  if (index < 0 || j < 0 || index >= eff.length || j >= eff.length) return;
+  commitLiChange(im, [], function () {
+    var order = eff.map(function (li) { return li.id; });
+    var t = order[index]; order[index] = order[j]; order[j] = t;
+    setLineItemOrder(im, order);
+  });
+}
+
+function sortLineItems() {
+  var im = currentImage();
+  if (!im) return;
+  var eff = effectiveLineItems(im);
+  if (eff.length < 2) return;
+  var sorted = eff.slice().sort(function (a, b) { return readingCmp(boxesReadingKey(a.boxes), boxesReadingKey(b.boxes)); });
+  if (sorted.every(function (li, i) { return li === eff[i]; })) { toast("Line items are already in reading order."); return; }
+  commitLiChange(im, [], function () { setLineItemOrder(im, sorted.map(function (li) { return li.id; })); });
+  toast("Renumbered " + eff.length + " line items top-to-bottom.", "ok");
+}
+
+function ungroupLineItems(ids) {
+  var im = currentImage();
+  if (!im || !ids.length) return;
+  var set = new Set(ids);
+  var boxes = im.boxes.filter(function (b) { return b.li != null && set.has(b.li); });
+  if (!boxes.length) return;
+  commitLiChange(im, boxes, function () { boxes.forEach(function (b) { b.li = null; }); });
+}
+
+function selectLineItems(ids, additive) {
+  var im = currentImage();
+  if (!im) return;
+  var set = new Set(ids);
+  var sel = additive ? new Set(state.selection) : new Set();
+  im.boxes.forEach(function (b) { if (b.li != null && set.has(b.li)) sel.add(b.id); });
+  state.selection = sel;
+  lastClick = null;
+  syncSelectionPanels();
+  requestRedraw();
+}
+
+// line items touched by the selection: id -> "all" | "some"
+function lineItemSelectionState(im, eff) {
+  var out = new Map();
+  eff.forEach(function (li) {
+    var n = 0;
+    li.boxes.forEach(function (b) { if (state.selection.has(b.id)) n++; });
+    if (n) out.set(li.id, n === li.boxes.length ? "all" : "some");
+  });
+  return out;
+}
+
+function selectClassBoxes(cid, additive) {
+  var im = currentImage();
+  if (!im) return;
+  var sel = additive ? new Set(state.selection) : new Set();
+  im.boxes.forEach(function (b) { if (b.labels.indexOf(cid) !== -1) sel.add(b.id); });
+  state.selection = sel;
+  lastClick = null;
+  syncSelectionPanels();
+  requestRedraw();
+}
+
+function setShowLineItems(on) {
+  state.showLineItems = !!on;
+  if (dom.btnLineItems) dom.btnLineItems.classList.toggle("active", state.showLineItems);
+  requestRedraw();
+}
+
+function lineItemSummary(li) {
+  var names = [];
+  state.classes.forEach(function (c) {
+    li.boxes.forEach(function (b) { if (b.labels.indexOf(c.cid) !== -1) names.push(c.name + (b.empty ? " ∅" : "")); });
+  });
+  return names.join(", ");
+}
+
+var liAnchorIndex = null; // for shift-click range selection in the line item list
+function renderLineItemList() {
+  var host = dom.liList;
+  if (!host) return;
+  host.innerHTML = "";
+  var im = currentImage();
+  var eff = im ? effectiveLineItems(im) : [];
+  dom.liCount.textContent = eff.length;
+  dom.btnLiGroup.disabled = !(im && state.selection.size);
+  dom.btnLiSort.disabled = eff.length < 2;
+  if (!eff.length) {
+    host.appendChild(el("div", "sel-empty", im ? "No line items on this image. Select the boxes of one row/entry and press G (or + Group)." : ""));
+    return;
+  }
+  var selState = lineItemSelectionState(im, eff);
+  eff.forEach(function (li, i) {
+    var st = selState.get(li.id);
+    var row = el("div", "li-row" + (st === "all" ? " active" : st === "some" ? " partial" : ""));
+    var sw = el("span", "li-idx", "#" + li.index);
+    sw.style.background = lineItemColor(li.index);
+    row.appendChild(sw);
+    var summary = lineItemSummary(li);
+    var name = el("span", "li-fields", summary);
+    name.title = summary;
+    row.appendChild(name);
+    row.appendChild(el("span", "ccount", String(li.boxes.length)));
+    var reorder = el("div", "reorder");
+    var up = el("span", null, "▲"); up.title = "Move up (lower index)";
+    var down = el("span", null, "▼"); down.title = "Move down (higher index)";
+    up.addEventListener("click", function (e) { e.stopPropagation(); moveLineItem(i, -1); });
+    down.addEventListener("click", function (e) { e.stopPropagation(); moveLineItem(i, 1); });
+    reorder.appendChild(up); reorder.appendChild(down);
+    row.appendChild(reorder);
+    var del = el("span", "del", "✕");
+    del.title = "Ungroup (boxes stay, as regular fields)";
+    del.addEventListener("click", function (e) { e.stopPropagation(); ungroupLineItems([li.id]); });
+    row.appendChild(del);
+    row.title = "Click: select its boxes · Ctrl/Cmd+click: add/remove · Shift+click: select a range";
+    row.addEventListener("click", function (e) {
+      if (e.shiftKey && liAnchorIndex !== null && liAnchorIndex < eff.length) {
+        var lo = Math.min(liAnchorIndex, i), hi = Math.max(liAnchorIndex, i);
+        selectLineItems(eff.slice(lo, hi + 1).map(function (x) { return x.id; }), e.ctrlKey || e.metaKey);
+        return;
+      }
+      liAnchorIndex = i;
+      if (e.ctrlKey || e.metaKey) {
+        if (st === "all") {
+          li.boxes.forEach(function (b) { state.selection.delete(b.id); });
+          syncSelectionPanels(); requestRedraw();
+        } else selectLineItems([li.id], true);
+      } else selectLineItems([li.id], false);
+    });
+    host.appendChild(row);
+  });
+}
+
+// Field properties of the current selection: line item membership, empty flag, (single) text.
+function renderFieldProps(host, im, boxes) {
+  var wrap = el("div", "field-props");
+
+  // line item membership
+  var liRow = el("div", "fp-row");
+  liRow.appendChild(el("label", null, "Line item"));
+  var sel = el("select");
+  var eff = effectiveLineItems(im);
+  var labeled = boxes.filter(function (b) { return b.labels.length; });
+  var lis = new Set(labeled.map(function (b) { return b.li == null ? "" : String(b.li); }));
+  var mixed = lis.size > 1;
+  if (mixed) { var mo = el("option", null, "(mixed)"); mo.value = "__mixed__"; mo.disabled = true; sel.appendChild(mo); }
+  var none = el("option", null, "— none (regular field) —"); none.value = ""; sel.appendChild(none);
+  eff.forEach(function (li) {
+    var o = el("option", null, "#" + li.index + "  ·  " + li.boxes.length + " field(s)");
+    o.value = String(li.id);
+    sel.appendChild(o);
+  });
+  var nw = el("option", null, "+ new line item (G)"); nw.value = "__new__"; sel.appendChild(nw);
+  sel.value = mixed ? "__mixed__" : (lis.size ? Array.from(lis)[0] : "");
+  sel.addEventListener("change", function () {
+    var v = sel.value;
+    sel.blur();
+    if (v === "__new__") groupSelectionAsLineItem();
+    else if (v === "") removeSelectionFromLineItems();
+    else if (v !== "__mixed__") assignSelectionToLineItem(parseInt(v, 10));
+  });
+  liRow.appendChild(sel);
+  wrap.appendChild(liRow);
+
+  // empty flag (tri-state, applies to all selected boxes)
+  var est = emptyStateForSelection();
+  var eRow = el("div", "label-check-row fp-check");
+  eRow.appendChild(el("span", "tristate" + (est === "all" ? " all" : est === "some" ? " some" : "")));
+  var eName = el("span", "name", "Empty field (no value)");
+  eRow.appendChild(eName);
+  eRow.appendChild(el("kbd", null, "E"));
+  eRow.title = "Mark the selected field(s) as present in the layout but empty";
+  eRow.addEventListener("click", toggleEmptyOnSelection);
+  wrap.appendChild(eRow);
+
+  // text value (single selection)
+  if (boxes.length === 1) {
+    var box = boxes[0];
+    var tRow = el("div", "fp-row");
+    tRow.appendChild(el("label", null, "Text"));
+    var ti = el("input", "fp-text");
+    ti.type = "text";
+    ti.placeholder = box.empty ? "(empty field)" : "value (optional, for VRDU)";
+    ti.value = box.text || "";
+    ti.spellcheck = false;
+    ti.addEventListener("change", function () { setBoxText(im, box, ti.value); });
+    ti.addEventListener("keydown", function (e) { if (e.key === "Enter") ti.blur(); });
+    tRow.appendChild(ti);
+    wrap.appendChild(tRow);
+  }
+  host.appendChild(wrap);
+}
+
+/* ----------------------------------------------------------------- *
  *  CLASS LIST PANEL
  * ----------------------------------------------------------------- */
 function classUsageCount(cid) {
@@ -1864,7 +2705,9 @@ function renderClassList() {
     });
     row.appendChild(name);
 
-    var count = el("span", "ccount", String(classUsageCount(c.cid)));
+    var count = el("span", "ccount clickable", String(classUsageCount(c.cid)));
+    count.title = "Boxes using this class (whole project). Click: select them on this image \u00b7 Shift/Ctrl+click: add to selection";
+    count.addEventListener("click", function (e) { e.stopPropagation(); selectClassBoxes(c.cid, e.shiftKey || e.ctrlKey || e.metaKey); });
     row.appendChild(count);
 
     var del = el("span", "del", "\u2715");
@@ -2008,6 +2851,8 @@ function renderImageList() {
     var row = el("div", "img-row" + (i === state.currentImageIndex ? " active" : ""));
     var name = el("span", "name", im.name);
     var count = el("span", "count", String(im.boxes ? im.boxes.length : 0));
+    var nLi = im.boxes ? effectiveLineItems(im).length : 0;
+    count.title = (im.boxes ? im.boxes.length : 0) + " box(es)" + (nLi ? ", " + nLi + " line item(s)" : "");
     var del = el("span", "imgdel", "\u2715");
     del.title = "Remove image from project";
     del.addEventListener("click", function (e) { e.stopPropagation(); removeImage(i); });
@@ -2069,6 +2914,7 @@ function finishProjectInit() {
   $("#emptyState").hidden = true;
   $("#emptyState").style.display = "none";
   dom.btnSave.disabled = false;
+  dom.saveFormat.disabled = false;
   dom.projectNameInput.disabled = false;
   dom.projectNameInput.value = state.projectName;
   dom.restoreBanner.hidden = true;
@@ -2130,10 +2976,10 @@ async function addImagesFromFiles(fileList) {
           name: finalName, path: finalName,
           width: dims.w, height: dims.h,
           blob: typedBlob, url: url,
-          boxes: [], nextBoxId: 1
+          boxes: [], nextBoxId: 1, lineItems: [], nextLiId: 1
         });
       } catch (err) {
-        console.error("[yolo-obb-editor] failed to add image", file.name, err);
+        console.error("[sfrd-obb-annotator] failed to add image", file.name, err);
       }
       updateLoading("Adding images\u2026", (myIdx + 1) + " / " + files.length);
     }
@@ -2210,7 +3056,9 @@ function syncSelectionPanels() {
     im.boxes.forEach(function (b) { if (b.id === selIds[0]) box = b; });
     if (box) {
       var info = el("div", null);
-      info.appendChild(el("div", null, "Box #" + box.id + "  \u00b7  " + box.labels.length + " label(s)"));
+      var liIdx = box.li != null ? lineItemIndexMap(im).get(box.li) : undefined;
+      info.appendChild(el("div", null, "Box #" + box.id + "  \u00b7  " + box.labels.length + " label(s)" +
+        (liIdx !== undefined ? "  \u00b7  line item #" + liIdx : "") + (box.empty ? "  \u00b7  empty" : "")));
       var grid = el("div", "coord-grid");
       ["1", "2", "3", "4"].forEach(function (lbl, idx) {
         grid.appendChild(el("label", null, "P" + lbl));
@@ -2239,10 +3087,12 @@ function syncSelectionPanels() {
       selHost.appendChild(info);
     }
   } else {
-    selHost.appendChild(el("div", "sel-empty", selIds.length + " boxes selected. Use the label checklist below to add/remove a label across all of them."));
+    selHost.appendChild(el("div", "sel-empty", selIds.length + " boxes selected. Labels, line item and the empty flag below apply to all of them."));
   }
+  if (im && selIds.length) renderFieldProps(selHost, im, selectedBoxes(im));
 
   renderLabelChecklist();
+  renderLineItemList();
 }
 
 function renderLabelChecklist() {
@@ -2430,8 +3280,7 @@ function applyCellDetection(im, cells, imgW, imgH, cid, replace) {
   }
   cells.forEach(function (c) {
     var x1 = c.bbox[0] / imgW, y1 = c.bbox[1] / imgH, x2 = c.bbox[2] / imgW, y2 = c.bbox[3] / imgH;
-    var box = { id: im.nextBoxId++, pts: new Float64Array([x1, y1, x2, y1, x2, y2, x1, y2]), labels: [cid] };
-    recomputeBBox(box);
+    var box = makeBox(im, [x1, y1, x2, y1, x2, y2, x1, y2], [cid]);
     im.boxes.push(box);
     rec.added.push(box);
   });
@@ -2587,6 +3436,14 @@ function wireEvents() {
     e.target.value = "";
   });
   dom.btnSave.addEventListener("click", saveZip);
+  dom.saveFormat.addEventListener("change", function () {
+    setSaveFormat(dom.saveFormat.value);
+    dom.saveFormat.blur();
+    scheduleAutosave(false);
+  });
+  dom.btnLineItems.addEventListener("click", function () { setShowLineItems(!state.showLineItems); });
+  dom.btnLiGroup.addEventListener("click", groupSelectionAsLineItem);
+  dom.btnLiSort.addEventListener("click", sortLineItems);
 
   dom.btnNewProject.addEventListener("click", newProject);
   var btnNewProject2 = $("#btnNewProject2");
@@ -2635,6 +3492,7 @@ function wireEvents() {
   dom.viewport.addEventListener("pointermove", onPointerMove);
   window.addEventListener("pointerup", onPointerUp);
   dom.viewport.addEventListener("wheel", onWheel, { passive: false });
+  dom.viewport.addEventListener("dblclick", onDoubleClick);
   dom.viewport.addEventListener("contextmenu", function (e) { e.preventDefault(); });
 
   window.addEventListener("keydown", onKeyDown);
@@ -2683,6 +3541,7 @@ function initHelp() {
       [K("F"), "Fit image to window"],
       [K("O"), "Toggle overlap shading"],
       [K("L"), "Toggle label colors (stripes for multi-label boxes)"],
+      [K("I"), "Toggle line item outlines / numbers"],
       [K("?") + " / " + K("F1"), "Show / hide this help"]
     ]) +
     "<h4>Selecting</h4>" + rows([
@@ -2691,7 +3550,17 @@ function initHelp() {
       ["Drag empty area", "Rubber-band select"],
       [K("Shift") + "/" + K("Ctrl") + " + drag", "Rubber-band add to selection, even over boxes"],
       [K("Ctrl") + "+" + K("A"), "Select all visible boxes"],
-      [K("Esc"), "Clear selection"]
+      [K("Esc"), "Clear selection"],
+      ["Click a class's count", "Select that class's boxes on this image (" + K("Shift") + " adds)"]
+    ]) +
+    "<h4>Line items &amp; field flags</h4>" + rows([
+      [K("G"), "Group the selected boxes into a new line item (numbered in reading order)"],
+      [K("Shift") + "+" + K("G"), "Remove the selected boxes from their line item"],
+      ["Double-click box", "Select its whole line item (" + K("Shift") + " adds)"],
+      ["Line items panel", "Click selects a line item; " + K("Ctrl") + "+click toggles, " + K("Shift") + "+click selects a range; \u25B2\u25BC renumber; \u2715 ungroups; Sort renumbers top-to-bottom"],
+      ["Selection panel", "Line item dropdown moves the whole selection into a line item; Text sets the field value"],
+      [K("E"), "Toggle \u201cempty field\u201d on the selection (dashed outline, \u2205)"],
+      [K("Ctrl") + "+" + K("D"), "Duplicating line-item boxes puts the copies in a new line item right after the original"]
     ]) +
     "<h4>Editing</h4>" + rows([
       ["Drag box body", "Move (whole selection moves together)"],
@@ -2707,7 +3576,8 @@ function initHelp() {
     "<h4>View &amp; file</h4>" + rows([
       ["Scroll", "Zoom around the cursor (" + K("+") + " / " + K("-") + " also work)"],
       [K("Space") + " + drag, middle/right drag", "Pan"],
-      [K("Ctrl") + "+" + K("S"), "Save zip"]
+      [K("Ctrl") + "+" + K("S"), "Save zip in the format chosen next to Save (SfRD-OBB or VRDU)"],
+      ["Open Zip", "Opens either format \u2014 a zip containing dataset.jsonl is read as VRDU"]
     ]);
 }
 
@@ -2721,7 +3591,9 @@ function isHelpOpen() { return dom.helpModal && !dom.helpModal.hidden; }
 document.addEventListener("DOMContentLoaded", function () {
   dom = {
     fileInput: $("#fileInput"),
-    btnLoad: $("#btnLoad"), btnSave: $("#btnSave"), btnNewProject: $("#btnNewProject"),
+    btnLoad: $("#btnLoad"), btnSave: $("#btnSave"), btnNewProject: $("#btnNewProject"), saveFormat: $("#saveFormat"),
+    btnLineItems: $("#btnLineItems"), liList: $("#liList"), liCount: $("#liCount"),
+    btnLiGroup: $("#btnLiGroup"), btnLiSort: $("#btnLiSort"),
     btnAddImages: $("#btnAddImages"), imageFilesInput: $("#imageFilesInput"),
     projectNameInput: $("#projectNameInput"), noImagesHint: $("#noImagesHint"),
     autosaveStatus: $("#autosaveStatus"), btnClearAutosave: $("#btnClearAutosave"),
