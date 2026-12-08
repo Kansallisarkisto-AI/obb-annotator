@@ -80,8 +80,8 @@ var state = {
   colorByLabels: false, // tint boxes with their label colors (diagonal stripes when multi-labeled)
   showLineItems: true,  // outline + number each line item on the canvas
 
-  saveFormat: "sfrd",   // 'sfrd' (SfRD-OBB txt labels) | 'vrdu' (VRDU dataset.jsonl)
-  vrduMatchFuncs: {},   // class name -> VRDU match function name (kept from a loaded meta.json)
+  saveFormat: "json",   // 'json' (SfRD JSON, annotations.json) | 'sfrd' (SfRD-OBB txt labels, YOLO-OBB compatible)
+  templateGroups: [],   // ordered template group names (SfRD template suggestion "components")
 
   loaded: false,
   dirty: false
@@ -270,6 +270,151 @@ function parseLabelText(text, posInfo) {
   return { boxes: boxes, nonExactMerges: nonExactMerges };
 }
 
+/* ---- Template groups ----------------------------------------------------------------------
+ * SfRD's template suggestion (structuralizer --suggest_templates) writes
+ *   suggested_templates/component<i>/p<rank>_<original file name>
+ * one folder per connected component of the alignment graph (= one template), p0 being the most
+ * central page. Any image found in a "component<i>" folder joins template group "component<i>",
+ * with the rank taken from its "p<rank>_" prefix. */
+function templateInfoFromPath(path) {
+  var parts = String(path || "").split("/");
+  var group = null;
+  for (var i = parts.length - 2; i >= 0; i--) {
+    if (/^component\d+$/i.test(parts[i])) { group = parts[i]; break; }
+  }
+  var m = /^p(\d+)_/i.exec(parts[parts.length - 1] || "");
+  return { group: group, rank: group && m ? parseInt(m[1], 10) : null };
+}
+function compareTemplateGroupNames(a, b) {
+  var na = /(\d+)$/.exec(a), nb = /(\d+)$/.exec(b);
+  if (na && nb && a.replace(/\d+$/, "") === b.replace(/\d+$/, "")) return parseInt(na[1], 10) - parseInt(nb[1], 10);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+// image order: by template group (in the given order, ungrouped last), then rank, then name
+function sortImagesByGroup(images, groupOrder) {
+  function gi(im) { var k = im.group == null ? -1 : groupOrder.indexOf(im.group); return k < 0 ? 1e9 : k; }
+  return images.slice().sort(function (a, b) {
+    return (gi(a) - gi(b)) ||
+      ((a.rank == null ? 1e9 : a.rank) - (b.rank == null ? 1e9 : b.rank)) ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  });
+}
+function collectGroupOrder(images, preferred) {
+  var order = (preferred || []).filter(function (g, i, arr) { return typeof g === "string" && g && arr.indexOf(g) === i; });
+  var extra = [];
+  images.forEach(function (im) { if (im.group && order.indexOf(im.group) < 0 && extra.indexOf(im.group) < 0) extra.push(im.group); });
+  extra.sort(compareTemplateGroupNames);
+  return order.concat(extra);
+}
+
+/* ---- Images only (e.g. an SfRD template suggestion folder/zip) ----------------------------- */
+async function parseImagesOnlyProject(ctx) {
+  if (!ctx.allImageEntries.length) throw new Error("No images found.");
+  var images = ctx.allImageEntries.map(function (ie) {
+    var t = templateInfoFromPath(ie.path);
+    return { name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: [], group: t.group, rank: t.rank };
+  });
+  dedupeImageNames(images);
+  var nGrouped = images.filter(function (im) { return im.group; }).length;
+  var groups = collectGroupOrder(images, []);
+  var top = ctx.allImageEntries[0].path.split("/");
+  var name = top.length > 1 ? top[0] : "annotations";
+  if (/^component\d+$/i.test(name)) name = "suggested_templates";
+  return {
+    projectName: name, classNames: ["object"], classFlags: [], images: images, templateGroups: groups,
+    notes: nGrouped ? ["Template suggestions: " + nGrouped + " image(s) in " + groups.length + " template group(s)."] : []
+  };
+}
+// image names must be unique (they key labels/<stem>.txt); suffix duplicates from different folders
+function dedupeImageNames(images) {
+  var seen = {};
+  images.forEach(function (im) {
+    var name = im.name, base = name.replace(/\.[^.]+$/, ""), ext = (name.match(/\.[^.]+$/) || [""])[0], n = 1;
+    while (seen[name.replace(/\.[^.]+$/, "").toLowerCase()]) name = base + "_" + (n++) + ext;
+    seen[name.replace(/\.[^.]+$/, "").toLowerCase()] = true;
+    im.name = name;
+  });
+}
+
+/* ---- SfRD JSON (annotations.json + images/) ------------------------------------------------
+ * The editor's own format; see saveSfrdJsonZip and README for the layout. Coordinates in the file
+ * are pixels of the image size stored next to them, converted to normalized ones after decoding. */
+async function parseSfrdJsonProject(ctx) {
+  var doc;
+  try { doc = JSON.parse(await ctx.jsonEntry.entry.async("string")); }
+  catch (e) { throw new Error(pickBaseName(ctx.jsonEntry.path) + " is not valid JSON: " + e.message); }
+  if (!doc || doc.format !== "sfrd-annotations") throw new Error(pickBaseName(ctx.jsonEntry.path) + " is not an SfRD JSON annotation file (\"format\" must be \"sfrd-annotations\").");
+  var notes = [];
+  if (doc.version > 2) notes.push("annotations.json is format version " + doc.version + "; this editor knows up to version 2 \u2014 unknown fields were ignored.");
+
+  // version 1 marked choice options in-band (name prefix __ / ||); from version 2 on they are
+  // flags on the class: {"name", "blackout": "underline"|"crossout", "choice_group": "..."}
+  var inband = !(doc.version >= 2);
+  var classNames = [], classFlags = [];
+  function classIdx(name) {
+    var i = classNames.indexOf(name);
+    if (i < 0) { classNames.push(name); classFlags.push(inband ? inbandBlackout(name) : null); i = classNames.length - 1; }
+    return i;
+  }
+  (doc.classes || []).forEach(function (c) {
+    var n = typeof c === "string" ? c : (c && c.name);
+    if (typeof n !== "string" || !n) return;
+    var k = classIdx(n);
+    if (!inband && c && typeof c === "object") classFlags[k] = normBlackout(c.blackout, c.choice_group);
+  });
+
+  var baseDir = ctx.jsonEntry.path.indexOf("/") >= 0 ? ctx.jsonEntry.path.replace(/[^/]*$/, "") : "";
+  var byPath = {}, byName = {};
+  ctx.allImageEntries.forEach(function (ie) { byPath[ie.path] = ie; if (!byName[ie.name]) byName[ie.name] = ie; });
+
+  var images = [], missing = [], bad = 0, used = new Set();
+  (doc.images || []).forEach(function (rec) {
+    if (!rec || typeof rec.file !== "string") { bad++; return; }
+    var ie = byPath[baseDir + rec.file] || byPath[rec.file] || byName[pickBaseName(rec.file)];
+    if (!ie || used.has(ie)) { missing.push(rec.file); return; }
+    used.add(ie);
+    var boxesRaw = [];
+    (rec.boxes || []).forEach(function (b) {
+      var pts = null;
+      if (b && Array.isArray(b.obb) && b.obb.length === 4) {
+        pts = [];
+        b.obb.forEach(function (p) { pts.push(Number(p && p[0]), Number(p && p[1])); });
+      } else if (b && Array.isArray(b.rect) && b.rect.length === 4) { // [x0, y0, x1, y1], handy when writing by hand
+        var r = b.rect.map(Number);
+        pts = [r[0], r[1], r[2], r[1], r[2], r[3], r[0], r[3]];
+      }
+      if (!pts || pts.some(function (v) { return !isFinite(v); })) { bad++; return; }
+      var labels = [];
+      (Array.isArray(b.labels) ? b.labels : (typeof b.label === "string" ? [b.label] : [])).forEach(function (n) {
+        if (typeof n !== "string" || !n) return;
+        var k = classIdx(n);
+        if (labels.indexOf(k) < 0) labels.push(k);
+      });
+      boxesRaw.push({
+        pts: pts, labels: labels,
+        li: (Number.isInteger(b.line_item) && b.line_item >= 0) ? b.line_item : null,
+        empty: b.empty === true, text: typeof b.text === "string" ? b.text : ""
+      });
+    });
+    var t = templateInfoFromPath(ie.path);
+    images.push({
+      name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw,
+      pxRef: { w: Number(rec.width) || 0, h: Number(rec.height) || 0 },
+      group: typeof rec.template_group === "string" && rec.template_group ? rec.template_group : t.group,
+      rank: Number.isInteger(rec.template_rank) ? rec.template_rank : t.rank
+    });
+  });
+  if (missing.length) notes.push(missing.length + " image(s) listed in annotations.json were not found and were skipped: " + missing.slice(0, 3).join(", ") + (missing.length > 3 ? ", \u2026" : ""));
+  if (bad) notes.push(bad + " malformed box(es)/image entries were skipped.");
+  if (!images.length) throw new Error("None of the images listed in annotations.json were found in the zip/folder.");
+  if (!classNames.length) classNames.push("object");
+  var tg = (doc.template_groups || []).map(function (g) { return typeof g === "string" ? g : (g && g.name); });
+  return {
+    projectName: (typeof doc.project === "string" && doc.project) || ctx.jsonEntry.path.split("/")[0] || "annotations",
+    classNames: classNames, classFlags: classFlags, images: images, templateGroups: collectGroupOrder(images, tg), notes: notes
+  };
+}
+
 /* ---- SfRD-OBB zip (classes.txt + labels/*.txt [+ notes.json]) ------------------------------
  * Line items are collapsed into numbered classes (<field>_<lineItemIndex>) on save. notes.json
  * carries an "sfrd" section mapping those collapsed class positions back to their base class and
@@ -289,16 +434,21 @@ async function parseSfrdObbProject(ctx) {
     } catch (e) { console.warn("[sfrd-obb-annotator] notes.json is not valid JSON -- ignored", e); }
   }
   var liMap = (sfrd && sfrd.line_item_classes) || {};
+  // choice options: our notes.json records the original names and groups behind SfRD's in-band
+  // "__<n>_" / "||<n>_" names; plain SfRD-OBB files (no sfrd section) are read the in-band way
+  var choiceMap = (sfrd && sfrd.choice_classes) || {};
 
-  var baseNames = [], rawToBase = {};
+  var baseNames = [], baseFlags = [], rawToBase = {};
   rawNames.forEach(function (name, pos) {
     if (liMap[pos]) return;
     rawToBase[pos] = baseNames.length;
-    baseNames.push(name);
+    var ch = choiceMap[pos];
+    if (ch && typeof ch.name === "string") { baseNames.push(ch.name); baseFlags.push(normBlackout(ch.blackout, ch.choice_group)); }
+    else { baseNames.push(name); baseFlags.push(sfrd ? null : inbandBlackout(name)); }
   });
   function baseByName(name) {
     var i = baseNames.indexOf(name);
-    if (i < 0) { baseNames.push(name); i = baseNames.length - 1; }
+    if (i < 0) { baseNames.push(name); baseFlags.push(sfrd ? null : inbandBlackout(name)); i = baseNames.length - 1; }
     return i;
   }
   var posCache = {};
@@ -312,6 +462,7 @@ async function parseSfrdObbProject(ctx) {
       if (rawToBase[pos] === undefined) { // class id beyond classes.txt
         rawToBase[pos] = baseNames.length;
         baseNames.push(rawNames[pos] !== undefined ? rawNames[pos] : "class_" + pos);
+        baseFlags.push(sfrd ? null : inbandBlackout(baseNames[baseNames.length - 1]));
       }
       info = { base: rawToBase[pos], li: null };
     }
@@ -343,7 +494,13 @@ async function parseSfrdObbProject(ctx) {
         return { pts: b.pts, labels: b.labels, li: b.li, empty: empty, text: text };
       });
     }
-    images.push({ name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw });
+    var ex = sfrdImages[ie.name] || sfrdImages[stem] || {};
+    var tp = templateInfoFromPath(ie.path);
+    images.push({
+      name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw,
+      group: typeof ex.template_group === "string" ? ex.template_group : tp.group,
+      rank: Number.isInteger(ex.template_rank) ? ex.template_rank : tp.rank
+    });
   }
   var notesOut = [];
   if (totalNonExactMerges > 0) {
@@ -352,11 +509,12 @@ async function parseSfrdObbProject(ctx) {
   }
   if (!baseNames.length) baseNames.push("object");
   var refPath = ctx.classesEntry ? ctx.classesEntry.name : ctx.imageEntries[0].path;
-  return { projectName: refPath.split("/")[0], classNames: baseNames, images: images, matchFuncs: {}, notes: notesOut };
+  return { projectName: refPath.split("/")[0], classNames: baseNames, classFlags: baseFlags, images: images,
+           templateGroups: collectGroupOrder(images, (sfrd && sfrd.template_groups) || []), notes: notesOut };
 }
 
 /* ---- VRDU zip (main/dataset.jsonl + main/meta.json + images) --------------------------------
- * Reads the extended mentions written by saveVrduZip ([text, bbox, segments, obb, empty]) as well
+ * Import only. Reads the extended mentions of earlier versions of this editor ([text, bbox, segments, obb, empty]) as well
  * as plain VRDU ones ([text, bbox, segments]). Every dataset record needs a matching image file
  * (same file name, or same name stem) somewhere in the zip; records without one are skipped,
  * since the original corpus ships PDFs, which this tool cannot render. */
@@ -369,7 +527,7 @@ async function readMaybeGzipText(entry, path) {
 }
 
 async function parseVrduProject(ctx) {
-  var matchFuncs = {}, classNames = [];
+  var classNames = [];
   function classIdx(name) {
     var i = classNames.indexOf(name);
     if (i < 0) { classNames.push(name); i = classNames.length - 1; }
@@ -379,7 +537,7 @@ async function parseVrduProject(ctx) {
     try {
       var meta = JSON.parse(await ctx.metaEntry.async("string"));
       var mf = (meta && meta.entity_name_to_match_func) || {};
-      Object.keys(mf).forEach(function (n) { classIdx(n); matchFuncs[n] = mf[n]; });
+      Object.keys(mf).forEach(classIdx);
       Object.keys((meta && meta.entity_appearance_pattern) || {}).forEach(classIdx);
     } catch (e) { console.warn("[sfrd-obb-annotator] meta.json is not valid JSON -- ignored", e); }
   }
@@ -461,7 +619,8 @@ async function parseVrduProject(ctx) {
       if (g.labels.indexOf(r.label) === -1) g.labels.push(r.label);
       if (!g.text && r.text) g.text = r.text;
     });
-    images.push({ name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw });
+    var tv = templateInfoFromPath(ie.path);
+    images.push({ name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw, group: tv.group, rank: tv.rank });
   }
 
   var notesOut = [];
@@ -472,18 +631,35 @@ async function parseVrduProject(ctx) {
   if (!classNames.length) classNames.push("object");
   return {
     projectName: ctx.datasetEntry.path.split("/")[0] || "annotations",
-    classNames: classNames, images: images, matchFuncs: matchFuncs, notes: notesOut
+    classNames: classNames, classFlags: classNames.map(inbandBlackout), images: images, templateGroups: collectGroupOrder(images, []), notes: notesOut
   };
 }
 
 async function loadZipFile(file) {
   console.log("[sfrd-obb-annotator] loadZipFile start:", file.name, file.size, "bytes");
-  showLoading("Reading zip…", file.name);
+  showLoading("Reading zip\u2026", file.name);
+  var zip;
+  try { zip = await JSZip.loadAsync(file); }
+  catch (err) { hideLoading(); console.error(err); toast("Failed to read zip: " + err.message, "err"); return; }
+  return loadProjectFromZip(zip, file.name);
+}
+
+// A dropped/picked folder is wrapped in an in-memory JSZip (files are referenced, not copied),
+// so folders and zips go through exactly the same loader.
+// files: [{file: File, path: "folder/sub/name.ext"}]
+async function loadFolderFiles(files, label) {
+  var zip = new JSZip();
+  files.forEach(function (f) { zip.file(f.path, f.file, { binary: true }); });
+  return loadProjectFromZip(zip, label || "folder");
+}
+
+async function loadProjectFromZip(zip, sourceName) {
+  showLoading("Reading\u2026", sourceName);
   try {
-    var zip = await JSZip.loadAsync(file);
-    console.log("[sfrd-obb-annotator] zip opened, entry count:", Object.keys(zip.files).length);
+    console.log("[sfrd-obb-annotator] project source opened, entry count:", Object.keys(zip.files).length);
     var files = zip.files;
     var ctx = {
+      jsonEntry: null,
       classesEntry: null, notesEntry: null, datasetEntry: null, metaEntry: null,
       labelEntries: [],    // {path, name, entry}
       imageEntries: [],    // {path, name, entry}   images under images/
@@ -494,7 +670,10 @@ async function loadZipFile(file) {
       var f = files[path];
       if (f.dir || /(^|\/)__MACOSX\//.test(path)) return;
       var base = pickBaseName(path);
-      if (base === "classes.txt") ctx.classesEntry = f;
+      if (base === "annotations.json") {
+        if (!ctx.jsonEntry || path.split("/").length < ctx.jsonEntry.path.split("/").length) ctx.jsonEntry = { path: path, entry: f };
+      }
+      else if (base === "classes.txt") ctx.classesEntry = f;
       else if (base === "notes.json") ctx.notesEntry = f;
       else if (base === "meta.json") ctx.metaEntry = f;
       else if (base === "dataset.jsonl" || base === "dataset.jsonl.gz") {
@@ -508,15 +687,32 @@ async function loadZipFile(file) {
       }
     });
 
-    var kind = ctx.datasetEntry ? "VRDU" : "SfRD-OBB";
-    if (!ctx.datasetEntry && !ctx.imageEntries.length) throw new Error("No files found under images/ in the zip (and no VRDU dataset.jsonl).");
+    // which format: SfRD JSON > VRDU > SfRD-OBB > plain images (e.g. SfRD template suggestions)
+    var kind = ctx.jsonEntry ? "SfRD JSON" : ctx.datasetEntry ? "VRDU" :
+      ((ctx.classesEntry || ctx.labelEntries.length) && ctx.imageEntries.length) ? "SfRD-OBB" : "images";
+    if (!ctx.allImageEntries.length) throw new Error("No images found (expected an SfRD JSON, SfRD-OBB or VRDU project, or a folder of images).");
     console.log("[sfrd-obb-annotator] format:", kind, "| images:", ctx.allImageEntries.length, "| label files:", ctx.labelEntries.length);
 
-    updateLoading("Parsing labels…");
-    var parsed = ctx.datasetEntry ? await parseVrduProject(ctx) : await parseSfrdObbProject(ctx);
-    var images = parsed.images.map(function (p) {
+    if (kind === "images" && state.loaded && state.images.length) {
+      hideLoading();
+      var nGroups = collectGroupOrder(ctx.allImageEntries.map(function (ie) { return templateInfoFromPath(ie.path); }), []).length;
+      if (confirm(sourceName + " contains only images (" + ctx.allImageEntries.length + (nGroups ? ", in " + nGroups + " template group(s)" : "") + ").\n\n" +
+          "OK: add them to the current project\nCancel: open them as a new project (the current one is closed)")) {
+        await addImagesFromFiles(await zipImageItems(zip));
+        return;
+      }
+      showLoading("Reading\u2026", sourceName);
+    }
+
+    updateLoading("Parsing labels\u2026");
+    var parsed = kind === "SfRD JSON" ? await parseSfrdJsonProject(ctx) :
+                 kind === "VRDU" ? await parseVrduProject(ctx) :
+                 kind === "SfRD-OBB" ? await parseSfrdObbProject(ctx) : await parseImagesOnlyProject(ctx);
+    var groupOrder = parsed.templateGroups || collectGroupOrder(parsed.images, []);
+    var images = sortImagesByGroup(parsed.images, groupOrder).map(function (p) {
       return { name: p.name, path: p.path, width: 0, height: 0, blob: null, url: null,
-               boxesRaw: p.boxesRaw, boxes: null, nextBoxId: 1, lineItems: [], nextLiId: 1, _entry: p._entry };
+               boxesRaw: p.boxesRaw, pxRef: p.pxRef || null, boxes: null, nextBoxId: 1, lineItems: [], nextLiId: 1,
+               group: p.group || null, rank: p.rank != null ? p.rank : null, _entry: p._entry };
     });
     state.projectName = parsed.projectName || "annotations";
     var classNames = parsed.classNames;
@@ -579,7 +775,8 @@ async function loadZipFile(file) {
     // same id-space as our internal `cid`s, which are an arbitrary incrementing counter used so
     // class renames/reorders/deletes never require rewriting every box. Every box label must be
     // translated through this table exactly once, right here.)
-    state.classes = classNames.map(function (name) { return { cid: uid(), name: name }; });
+    var flags = parsed.classFlags || [];
+    state.classes = classNames.map(function (name, i) { return { cid: uid(), name: name, blackout: flags[i] || null }; });
     var posToCid = state.classes.map(function (c) { return c.cid; });
 
     // finalize boxes with ids, translating positions -> cids and line-item indices -> line item ids
@@ -592,7 +789,10 @@ async function loadZipFile(file) {
         im.lineItems.push(id);
       });
       var boxes = [];
+      // SfRD JSON stores pixels of the image size written next to them -> normalize
+      var sx = im.pxRef ? 1 / (im.pxRef.w || im.width || 1) : 1, sy = im.pxRef ? 1 / (im.pxRef.h || im.height || 1) : 1;
       im.boxesRaw.forEach(function (b) {
+        if (im.pxRef) b.pts = b.pts.map(function (v, k) { return v * (k % 2 ? sy : sx); });
         var mappedLabels = [];
         b.labels.forEach(function (pos) {
           var cid = posToCid[pos];
@@ -607,31 +807,33 @@ async function loadZipFile(file) {
       im.boxes = boxes;
       delete im.boxesRaw;
       delete im._entry;
+      delete im.pxRef;
     });
 
     // commit to state
     state.classVisible = {};
     state.classes.forEach(function (c) { state.classVisible[c.cid] = true; });
-    state.vrduMatchFuncs = parsed.matchFuncs || {};
+    state.templateGroups = groupOrder.slice();
     state.images = images;
     state.currentImageIndex = -1; // switchToImage(0) below (via onProjectLoaded) performs the real init
     state.selection = new Set();
     state.history = []; state.future = [];
     state.loaded = true;
     state.dirty = false;
-    if (ctx.datasetEntry) setSaveFormat("vrdu");
-    else setSaveFormat("sfrd");
+    setSaveFormat(kind === "SfRD-OBB" ? "sfrd" : "json");
 
     hideLoading();
     var nLi = images.reduce(function (s, im) { return s + im.lineItems.length; }, 0);
-    toast("Loaded " + kind + " project: " + images.length + " image(s), " + state.classes.length + " classes" +
-      (nLi ? ", " + nLi + " line item(s)" : "") + ".", "ok");
+    toast((kind === "images" ? "Opened " + images.length + " image(s) as a new project" :
+      "Loaded " + kind + " project: " + images.length + " image(s), " + state.classes.length + " classes") +
+      (nLi ? ", " + nLi + " line item(s)" : "") +
+      (state.templateGroups.length ? ", " + state.templateGroups.length + " template group(s)" : "") + ".", "ok");
     parsed.notes.forEach(function (n) { toast(n, /skipped/.test(n) ? "err" : "ok"); });
     onProjectLoaded();
   } catch (err) {
     hideLoading();
     console.error(err);
-    toast("Failed to load zip: " + err.message, "err");
+    toast("Failed to load project: " + err.message, "err");
   }
 }
 
@@ -639,7 +841,7 @@ async function loadZipFile(file) {
  *  ZIP EXPORT
  * ----------------------------------------------------------------- */
 function setSaveFormat(fmtName) {
-  state.saveFormat = fmtName === "vrdu" ? "vrdu" : "sfrd";
+  state.saveFormat = fmtName === "sfrd" ? "sfrd" : "json";
   if (dom.saveFormat) dom.saveFormat.value = state.saveFormat;
 }
 
@@ -647,8 +849,8 @@ async function saveZip() {
   if (!state.loaded) return;
   var nUnlabeled = 0;
   state.images.forEach(function (im) { im.boxes.forEach(function (b) { if (!b.labels.length) nUnlabeled++; }); });
-  if (nUnlabeled) toast(nUnlabeled + " unlabeled box(es) are not exported \u2014 give them a label to include them (they stay in the editor and the browser backup).", "err");
-  if (state.saveFormat === "vrdu") return saveVrduZip();
+  if (state.saveFormat === "json") return saveSfrdJsonZip();
+  if (nUnlabeled) toast(nUnlabeled + " unlabeled box(es) are not exported \u2014 SfRD-OBB needs a class per box (SfRD JSON keeps them).", "err");
   return saveSfrdObbZip();
 }
 
@@ -688,13 +890,16 @@ async function saveSfrdObbZip() {
       if (eff.length > maxLi) maxLi = eff.length;
       eff.forEach(function (li) { li.boxes.forEach(function (b) { b.labels.forEach(function (cid) { liCids.add(cid); }); }); });
     });
-    var names = state.classes.map(function (c) { return c.name; });
+    // choice options get SfRD's in-band names (__<n>_name / ||<n>_name); originals go to notes.json
+    var enc = sfrdObbClassNames();
+    var names = enc.names.slice();
+    if (enc.regularLookingLikeChoice.length) toast("Regular class(es) starting with __ or || will be read as choice options by SfRD: " + enc.regularLookingLikeChoice.slice(0, 3).join(", "), "err");
     var collapsedPos = {}, liClassMeta = {};
     state.classes.forEach(function (c, ci) {
       if (!liCids.has(c.cid)) return;
       for (var k = 0; k < maxLi; k++) {
         var pos = names.length;
-        names.push(c.name + "_" + k);
+        names.push(enc.names[ci] + "_" + k);
         collapsedPos[c.cid + ":" + k] = pos;
         liClassMeta[pos] = { base: c.name, base_index: ci, line_item: k };
       }
@@ -728,8 +933,9 @@ async function saveSfrdObbZip() {
         });
       });
       lblFolder.file(im.name.replace(/\.[^.]+$/, "") + ".txt", lines.join("\n") + (lines.length ? "\n" : ""));
-      if (emptyLines.length || Object.keys(texts).length) {
+      if (emptyLines.length || Object.keys(texts).length || im.group) {
         var rec = {};
+        if (im.group) { rec.template_group = im.group; if (im.rank != null) rec.template_rank = im.rank; }
         if (emptyLines.length) rec.empty_lines = emptyLines;
         if (Object.keys(texts).length) rec.text = texts;
         perImage[im.name] = rec;
@@ -743,7 +949,12 @@ async function saveSfrdObbZip() {
         format: "sfrd-obb", version: 1,
         // collapsed class position -> {base class name, its position, line-item index}
         line_item_classes: liClassMeta,
-        // per image: label-file line numbers (0-based) of empty fields, and box texts by line number
+        // choice option classes: position -> original name, mode and choice group (their names in
+        // classes.txt carry SfRD's in-band "__<n>_" / "||<n>_" form)
+        choice_classes: enc.choiceMeta,
+        // template groups (SfRD template suggestion components), in order
+        template_groups: usedTemplateGroups(),
+        // per image: template group/rank, label-file line numbers (0-based) of empty fields, box texts by line number
         images: perImage
       }
     };
@@ -757,95 +968,98 @@ async function saveSfrdObbZip() {
   }
 }
 
-// One VRDU mention, extended: [text, bbox, segments, obb, empty]
-//   bbox = [page, xmin, ymin, xmax, ymax]            (5 items -- the axis-aligned box enclosing the OBB)
-//   obb  = [page, x1, y1, x2, y2, x3, y3, x4, y4]    (9 items -- corners in the same order as SfRD-OBB)
-// Coordinates are normalized to 0-1 like VRDU's. Tools that only know VRDU read [0], [1], [2].
-function vrduMention(b) {
-  var p = b.pts, bb = b.bbox;
-  var obb = [0];
-  for (var k = 0; k < 8; k++) obb.push(numR(p[k]));
-  return [b.text || "", [0, numR(bb[0]), numR(bb[1]), numR(bb[2]), numR(bb[3])], [], obb, !!b.empty];
+// Template groups that are in use (or explicitly created), in display order.
+function usedTemplateGroups() {
+  return collectGroupOrder(state.images, state.templateGroups);
 }
 
-async function saveVrduZip() {
-  showLoading("Building VRDU zip…");
+/* ---- SfRD JSON export -------------------------------------------------------------------
+ * One human-readable annotations.json next to images/. Everything is named, nothing positional:
+ *   classes          class names in order (order = SfRD label-path order, see "labels")
+ *   template_groups  template group names in order
+ *   images[]         file, width, height, template_group, template_rank, boxes[]
+ *   boxes[]          labels (class names), line_item (0-based index on this image), empty, text,
+ *                    obb: four [x, y] corners in pixels of this image (x right, y down)
+ * Written with one box per line so the file reads (and diffs) like a table. */
+function jsonInline(v) {
+  if (Array.isArray(v)) return "[" + v.map(jsonInline).join(", ") + "]";
+  if (v && typeof v === "object") {
+    return "{" + Object.keys(v).map(function (k) { return JSON.stringify(k) + ": " + jsonInline(v[k]); }).join(", ") + "}";
+  }
+  return JSON.stringify(v);
+}
+function jsonReadable(v, ind, key) {
+  ind = ind || "";
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  var inner = ind + "  ";
+  if (Array.isArray(v)) {
+    if (!v.length) return "[]";
+    var flat = v.every(function (x) { return x === null || typeof x !== "object"; });
+    if (flat && jsonInline(v).length <= 100) return jsonInline(v);
+    if (key === "boxes") return "[\n" + v.map(function (x) { return inner + jsonInline(x); }).join(",\n") + "\n" + ind + "]";
+    return "[\n" + v.map(function (x) { return inner + jsonReadable(x, inner); }).join(",\n") + "\n" + ind + "]";
+  }
+  var keys = Object.keys(v);
+  if (!keys.length) return "{}";
+  var simple = keys.every(function (k) { return v[k] === null || typeof v[k] !== "object"; });
+  if (simple && jsonInline(v).length <= 100) return jsonInline(v);
+  return "{\n" + keys.map(function (k) { return inner + JSON.stringify(k) + ": " + jsonReadable(v[k], inner, k); }).join(",\n") + "\n" + ind + "}";
+}
+function px2(x) { return Math.round(x * 100) / 100; }
+
+function buildSfrdJsonDoc() {
+  var names = state.classes.map(function (c) { return c.name; });
+  var dup = names.filter(function (n, i) { return names.indexOf(n) !== i; });
+  if (dup.length) throw new Error("Class names must be unique in SfRD JSON (labels are stored by name): " + dup.slice(0, 4).join(", "));
+  var doc = {
+    format: "sfrd-annotations",
+    version: 2,
+    about: "Boxes: obb = 4 corners [x, y] in pixels of the image (x right, y down from the top-left), " +
+      "labels = class names (SfRD label = labels joined by '->'), line_item = 0-based line item index on the image, " +
+      "empty = field present but blank. Classes with blackout = underline/crossout are options of the choice_group.",
+    project: state.projectName || "annotations",
+    classes: state.classes.map(function (c) {
+      var bo = classBlackout(c), o = { name: c.name };
+      if (bo) { o.blackout = bo.mode; o.choice_group = bo.group; }
+      return o;
+    }),
+    template_groups: usedTemplateGroups(),
+    images: []
+  };
+  state.images.forEach(function (im) {
+    var idxMap = lineItemIndexMap(im);
+    var W = im.width || 1, H = im.height || 1;
+    var rec = { file: "images/" + im.name, width: im.width, height: im.height };
+    if (im.group) { rec.template_group = im.group; if (im.rank != null) rec.template_rank = im.rank; }
+    rec.boxes = im.boxes.map(function (b) {
+      var o = { labels: state.classes.filter(function (c) { return b.labels.indexOf(c.cid) !== -1; }).map(function (c) { return c.name; }) };
+      var k = b.li != null ? idxMap.get(b.li) : undefined;
+      if (k !== undefined) o.line_item = k;
+      if (b.empty) o.empty = true;
+      if (b.text) o.text = b.text;
+      o.obb = [];
+      for (var q = 0; q < 8; q += 2) o.obb.push([px2(b.pts[q] * W), px2(b.pts[q + 1] * H)]);
+      return o;
+    });
+    doc.images.push(rec);
+  });
+  return doc;
+}
+
+async function saveSfrdJsonZip() {
+  showLoading("Building SfRD JSON zip…");
   try {
+    var doc = buildSfrdJsonDoc();
     var zip = new JSZip();
     var root = zip.folder(state.projectName || "annotations");
-    var main = root.folder("main");
-    var imgFolder = main.folder("images");
-    var liCids = new Set(), regularCids = new Set();
-    var out = [];
-    for (var i = 0; i < state.images.length; i++) {
-      var im = state.images[i];
-      updateLoading("Building VRDU zip…", "image " + (i + 1) + " / " + state.images.length);
-      if (im.blob) imgFolder.file(im.name, im.blob, { compression: "STORE" });
-      im.boxes.forEach(recomputeBBox);
-      var eff = effectiveLineItems(im);
-      var inLi = new Set();
-      eff.forEach(function (li) { li.boxes.forEach(function (b) { inLi.add(b); }); });
-      var anns = [];
-      // regular (unrepeated) fields: one entry per class, every mention of it
-      state.classes.forEach(function (c) {
-        var ms = [];
-        im.boxes.forEach(function (b) {
-          if (inLi.has(b) || b.labels.indexOf(c.cid) === -1) return;
-          ms.push(vrduMention(b));
-        });
-        if (ms.length) { anns.push([c.name, ms]); regularCids.add(c.cid); }
-      });
-      // line items, in order: [[field names], [[one mention per field name]]]
-      eff.forEach(function (li) {
-        var fnames = [], ms = [];
-        state.classes.forEach(function (c) {
-          li.boxes.forEach(function (b) {
-            if (b.labels.indexOf(c.cid) === -1) return;
-            fnames.push(c.name);
-            ms.push(vrduMention(b));
-            liCids.add(c.cid);
-          });
-        });
-        if (fnames.length) anns.push([fnames, [ms]]);
-      });
-      out.push(JSON.stringify({
-        filename: im.name,
-        file_path: "./images/" + im.name,
-        ocr: {
-          text: "",
-          pages: [{ page_id: 0, dimension: { width: im.width, height: im.height }, segment: [0, 0],
-                    tokens: [], lines: [], paragraphs: [], blocks: [] }]
-        },
-        annotations: anns
-      }));
-    }
-    main.file("dataset.jsonl", out.join("\n") + (out.length ? "\n" : ""));
-
-    var matchFn = {}, pattern = {};
-    state.classes.forEach(function (c) {
-      matchFn[c.name] = state.vrduMatchFuncs[c.name] || "GeneralStringMatch";
-      pattern[c.name] = liCids.has(c.cid) ? "line_item" : "unrepeated";
-    });
-    var mixed = state.classes.filter(function (c) { return liCids.has(c.cid) && regularCids.has(c.cid); });
-    if (mixed.length) toast("Used both inside and outside line items: " + mixed.map(function (c) { return c.name; }).join(", ") + " — marked as line_item in meta.json.", "err");
-    main.file("meta.json", JSON.stringify({
-      dataset_name: state.projectName || "annotations",
-      entity_name_to_match_func: matchFn,
-      entity_appearance_pattern: pattern,
-      sfrd_extensions: {
-        version: 1,
-        mention_fields: ["text", "bbox", "segments", "obb", "empty"],
-        bbox: "[page, xmin, ymin, xmax, ymax] normalized; axis-aligned box enclosing the obb",
-        obb: "[page, x1, y1, x2, y2, x3, y3, x4, y4] normalized; the oriented box corners",
-        empty: "true when the field exists in the layout but holds no value"
-      }
-    }, null, 2));
-
-    await finishZipDownload(zip, (state.projectName || "annotations") + "_vrdu.zip");
+    var imgFolder = root.folder("images");
+    state.images.forEach(function (im) { if (im.blob) imgFolder.file(im.name, im.blob, { compression: "STORE" }); });
+    root.file("annotations.json", jsonReadable(doc) + "\n");
+    await finishZipDownload(zip, (state.projectName || "annotations") + "_sfrd.zip");
   } catch (err) {
     hideLoading();
     console.error(err);
-    toast("Failed to save zip: " + err.message, "err");
+    toast("Failed to save: " + err.message, "err");
   }
 }
 
@@ -975,8 +1189,10 @@ async function runAutosave(full) {
       }
     }
     var perImageBoxes = {}, perImageNextBoxId = {}, perImageLineItems = {}, perImageNextLiId = {}, imageOrder = [];
+    var perImageTemplate = {};
     state.images.forEach(function (imm) {
       imageOrder.push(imm.name);
+      if (imm.group) perImageTemplate[imm.name] = { group: imm.group, rank: imm.rank };
       perImageNextBoxId[imm.name] = imm.nextBoxId;
       perImageNextLiId[imm.name] = imm.nextLiId || 1;
       // keep only line items that still have boxes (stale ids only matter for in-session undo)
@@ -992,7 +1208,7 @@ async function runAutosave(full) {
     await idbPut("meta", {
       key: "current",
       projectName: state.projectName,
-      classes: state.classes.map(function (c) { return { cid: c.cid, name: c.name }; }),
+      classes: state.classes.map(function (c) { return { cid: c.cid, name: c.name, blackout: c.blackout || null }; }),
       classVisible: state.classVisible,
       uidCounter: uid._n || 0,
       currentImageIndex: state.currentImageIndex,
@@ -1002,8 +1218,9 @@ async function runAutosave(full) {
       perImageLineItems: perImageLineItems,
       perImageNextLiId: perImageNextLiId,
       saveFormat: state.saveFormat,
-      vrduMatchFuncs: state.vrduMatchFuncs,
-      schema: 2,
+      templateGroups: state.templateGroups,
+      perImageTemplate: perImageTemplate,
+      schema: 4,
       savedAt: Date.now()
     });
     setAutosaveStatus("Backed up " + new Date().toLocaleTimeString());
@@ -1072,20 +1289,26 @@ async function restoreAutosavedProject() {
         blob: rec.blob, url: url, boxes: boxes,
         nextBoxId: (meta.perImageNextBoxId && meta.perImageNextBoxId[name]) || 1,
         lineItems: ((meta.perImageLineItems && meta.perImageLineItems[name]) || []).slice(),
-        nextLiId: (meta.perImageNextLiId && meta.perImageNextLiId[name]) || 1
+        nextLiId: (meta.perImageNextLiId && meta.perImageNextLiId[name]) || 1,
+        group: (meta.perImageTemplate && meta.perImageTemplate[name] && meta.perImageTemplate[name].group) || null,
+        rank: (meta.perImageTemplate && meta.perImageTemplate[name] && meta.perImageTemplate[name].rank != null) ? meta.perImageTemplate[name].rank : null
       };
       ensureImageLineItemFields(rimg);
       images.push(rimg);
     }
-    state.classes = (meta.classes || []).map(function (c) { return { cid: c.cid, name: c.name }; });
-    if (!state.classes.length) state.classes = [{ cid: uid(), name: "object" }];
+    // backups before schema 4 had no blackout flags: read those the in-band way
+    state.classes = (meta.classes || []).map(function (c) {
+      var bo = (meta.schema || 0) >= 4 ? (c.blackout ? normBlackout(c.blackout.mode, c.blackout.group) : null) : inbandBlackout(c.name);
+      return { cid: c.cid, name: c.name, blackout: bo };
+    });
+    if (!state.classes.length) state.classes = [{ cid: uid(), name: "object", blackout: null }];
     state.classVisible = meta.classVisible || {};
     state.classes.forEach(function (c) { if (state.classVisible[c.cid] === undefined) state.classVisible[c.cid] = true; });
     uid._n = Math.max(uid._n || 0, meta.uidCounter || 0);
     state.images = images;
     state.projectName = meta.projectName || "annotations";
-    state.vrduMatchFuncs = meta.vrduMatchFuncs || {};
-    setSaveFormat(meta.saveFormat || "sfrd");
+    state.templateGroups = Array.isArray(meta.templateGroups) ? meta.templateGroups.slice() : [];
+    setSaveFormat(meta.saveFormat === "sfrd" ? "sfrd" : "json");
     state.currentImageIndex = -1;
     state.selection = new Set();
     state.history = []; state.future = [];
@@ -1150,6 +1373,8 @@ function afterDataChange() {
   syncSelectionPanels();
   renderClassList();
   renderImageList();
+  renderBlackoutPanel();
+  scheduleBlackoutPreview();
   scheduleAutosave(false);
 }
 
@@ -1428,6 +1653,7 @@ function drawOverlay() {
   // line items: dashed outline around each line item's boxes, numbered with its export index
   var liList = effectiveLineItems(im);
   if (state.showLineItems && liList.length) drawLineItemHulls(ctx, im, v, liList, vx0, vy0, vx1, vy1);
+  drawBlackoutPreview(ctx, im);
 
   // multi-label hatch marker (small corner dot) -- only when reasonably zoomed in, and only for non-selected
   if (v.zoom > 0.35) {
@@ -2255,6 +2481,7 @@ function onKeyDown(evt) {
   }
   if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "e" || evt.key === "E")) { toggleEmptyOnSelection(); return; }
   if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "i" || evt.key === "I")) { setShowLineItems(!state.showLineItems); return; }
+  if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "k" || evt.key === "K")) { setBlackoutPreview(!boPreview.on); return; }
   if (!evt.ctrlKey && !evt.metaKey && !evt.altKey && (evt.key === "l" || evt.key === "L")) { setColorByLabels(!state.colorByLabels); return; }
   if (evt.key === "+" || evt.key === "=") { zoomBy(1.2); return; }
   if (evt.key === "-" || evt.key === "_") { zoomBy(1 / 1.2); return; }
@@ -2663,6 +2890,416 @@ function renderFieldProps(host, im, boxes) {
 }
 
 /* ----------------------------------------------------------------- *
+ *  BLACKOUT CHOICES (SfRD underline / crossout detection)
+ *
+ *  A class can be flagged as a choice OPTION: class.blackout =
+ *  { mode: "underline" | "crossout", group: "<choice group name>" }.
+ *  Options of one group are alternatives of one question. Per page SfRD
+ *  measures the black-pixel ratio inside each option box; after
+ *  subtracting each option's collection-wide baseline, underline picks
+ *  the darkest option and crossout the least dark (the one NOT crossed
+ *  out). The flags are stored as such in SfRD JSON; only the SfRD-OBB
+ *  export encodes them SfRD's in-band way (class name prefix "__" /
+ *  "||" + group number), see sfrdObbClassNames().
+ * ----------------------------------------------------------------- */
+
+// SfRD's in-band convention, used to READ files that only have names (SfRD-OBB without our
+// notes.json, VRDU, SfRD JSON v1): "__<n>..." = underline, "||<n>..." = crossout, group = first number.
+function inbandBlackout(name) {
+  if (typeof name !== "string") return null;
+  var mode = name.indexOf("__") === 0 ? "underline" : name.indexOf("||") === 0 ? "crossout" : null;
+  if (!mode) return null;
+  var m = /[0-9]+/.exec(name);
+  return { mode: mode, group: m ? m[0] : "ungrouped" };
+}
+function normBlackout(mode, group) {
+  if (mode !== "underline" && mode !== "crossout") return null;
+  group = group == null ? "" : String(group).trim();
+  return { mode: mode, group: group || "ungrouped" };
+}
+function classBlackout(c) { return c && c.blackout ? c.blackout : null; }
+function blackoutKey(bo) { return bo.mode + "\u0000" + bo.group; }
+
+// The label SfRD derives for a box: its class names in class-list order, joined by "->".
+function sfrdLabelPath(box) {
+  return state.classes.filter(function (c) { return box.labels.indexOf(c.cid) !== -1; })
+    .map(function (c) { return c.name; }).join("->");
+}
+function boxFirstClass(box) {
+  for (var i = 0; i < state.classes.length; i++) if (box.labels.indexOf(state.classes[i].cid) !== -1) return state.classes[i];
+  return null;
+}
+// A box is a choice option when its FIRST label (class order) is an option class: SfRD looks at
+// the start of the box's label path.
+function boxOption(box) {
+  var c = boxFirstClass(box), bo = classBlackout(c);
+  return bo ? { mode: bo.mode, group: bo.group, cls: c } : null;
+}
+
+// Choice groups from the class list, in order: [{key, mode, group, classes:[class]}]
+function blackoutGroups() {
+  var out = [], byKey = {};
+  state.classes.forEach(function (c) {
+    var bo = classBlackout(c);
+    if (!bo) return;
+    var k = blackoutKey(bo);
+    if (!byKey[k]) { byKey[k] = { key: k, mode: bo.mode, group: bo.group, classes: [] }; out.push(byKey[k]); }
+    byKey[k].classes.push(c);
+  });
+  return out;
+}
+
+// Class names for SfRD-OBB: options get SfRD's in-band prefix + group number. Groups named by a
+// number keep it; others get the next free number. A name already in the right form is kept.
+function sfrdObbClassNames() {
+  var groups = blackoutGroups(), num = {}, used = new Set();
+  groups.forEach(function (g) {
+    if (/^\d+$/.test(g.group) && !used.has(+g.group)) { num[g.key] = +g.group; used.add(+g.group); }
+  });
+  var next = 1;
+  groups.forEach(function (g) {
+    if (num[g.key] !== undefined) return;
+    while (used.has(next)) next++;
+    num[g.key] = next; used.add(next);
+  });
+  var warnings = [], choiceMeta = {};
+  var names = state.classes.map(function (c, pos) {
+    var bo = classBlackout(c);
+    if (!bo) {
+      if (inbandBlackout(c.name)) warnings.push(c.name);
+      return c.name;
+    }
+    var n = num[blackoutKey(bo)], ib = inbandBlackout(c.name);
+    var out = (ib && ib.mode === bo.mode && ib.group === String(n)) ? c.name : (bo.mode === "underline" ? "__" : "||") + n + "_" + c.name;
+    choiceMeta[pos] = { name: c.name, blackout: bo.mode, choice_group: bo.group };
+    return out;
+  });
+  return { names: names, choiceMeta: choiceMeta, regularLookingLikeChoice: warnings };
+}
+
+/* ---- metric, matching sfrd.cli_helpers.compute_blackout_metric(method="black_ratio", dilate=True) ---- */
+var boGrayCache = { url: null, data: null };
+async function grayForImage(im) {
+  if (boGrayCache.url === im.url && boGrayCache.data) return boGrayCache.data;
+  var img = await new Promise(function (res, rej) { var i = new Image(); i.onload = function () { res(i); }; i.onerror = rej; i.src = im.url; });
+  var w = img.naturalWidth, h = img.naturalHeight;
+  var cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  var cx = cv.getContext("2d", { willReadFrequently: true });
+  cx.drawImage(img, 0, 0);
+  var rgba = cx.getImageData(0, 0, w, h).data;
+  var gray = new Uint8Array(w * h);
+  var hist = new Float64Array(256), mn = 255, mx = 0;
+  for (var p = 0, q = 0; p < gray.length; p++, q += 4) {
+    // cv2.cvtColor(BGR2GRAY) fixed point: (R*4899 + G*9617 + B*1868 + 8192) >> 14
+    var g = (rgba[q] * 4899 + rgba[q + 1] * 9617 + rgba[q + 2] * 1868 + 8192) >> 14;
+    gray[p] = g; hist[g]++;
+    if (g < mn) mn = g; if (g > mx) mx = g;
+  }
+  var data = { w: w, h: h, gray: gray, thresh: otsuThreshold(hist, mn, mx) };
+  boGrayCache = { url: im.url, data: data };
+  return data;
+}
+// skimage.filters.threshold_otsu for an integer image: histogram over [min, max], bin centers = values
+function otsuThreshold(hist, mn, mx) {
+  if (mn >= mx) return mn;
+  var n = mx - mn + 1, w1 = new Float64Array(n), m1 = new Float64Array(n), w2 = new Float64Array(n), m2 = new Float64Array(n);
+  var cw = 0, cm = 0;
+  for (var i = 0; i < n; i++) { cw += hist[mn + i]; cm += hist[mn + i] * (mn + i); w1[i] = cw; m1[i] = cw ? cm / cw : 0; }
+  cw = 0; cm = 0;
+  for (var j = n - 1; j >= 0; j--) { cw += hist[mn + j]; cm += hist[mn + j] * (mn + j); w2[j] = cw; m2[j] = cw ? cm / cw : 0; }
+  var best = -1, idx = 0;
+  for (var k = 0; k < n - 1; k++) {
+    var d = m1[k] - m2[k + 1], v = w1[k] * w2[k + 1] * d * d;
+    if (v > best) { best = v; idx = k; }
+  }
+  return mn + idx;
+}
+function blackRatio(gd, box) {
+  var W = gd.w, H = gd.h, P = [];
+  for (var k = 0; k < 8; k += 2) P.push([Math.trunc(box.pts[k] * W), Math.trunc(box.pts[k + 1] * H)]); // poly.astype(np.int32)
+  var x0 = Math.min(P[0][0], P[1][0], P[2][0], P[3][0]), x1 = Math.max(P[0][0], P[1][0], P[2][0], P[3][0]);
+  var y0 = Math.min(P[0][1], P[1][1], P[2][1], P[3][1]), y1 = Math.max(P[0][1], P[1][1], P[2][1], P[3][1]);
+  // crop = gray[y:y+h, x:x+w] (numpy clips to the image)
+  var cx0 = Math.max(0, x0), cy0 = Math.max(0, y0), cx1 = Math.min(W - 1, x1), cy1 = Math.min(H - 1, y1);
+  var cw = cx1 - cx0 + 1, ch = cy1 - cy0 + 1;
+  if (cw <= 0 || ch <= 0) return NaN;
+  // polygon mask (cv2.fillPoly includes the boundary): axis-aligned quads fill the whole rect exactly
+  var mask = new Uint8Array(cw * ch), aa = (x1 - x0 + 1) * (y1 - y0 + 1);
+  var axisAligned = new Set(P.map(function (p) { return p[0] + "," + p[1]; })).size <= 4 &&
+    P.every(function (p) { return (p[0] === x0 || p[0] === x1) && (p[1] === y0 || p[1] === y1); });
+  if (axisAligned) mask.fill(1);
+  else {
+    var mc = document.createElement("canvas"); mc.width = cw; mc.height = ch;
+    var mx = mc.getContext("2d", { willReadFrequently: true });
+    mx.fillStyle = "#fff"; mx.strokeStyle = "#fff"; mx.lineWidth = 1;
+    mx.beginPath();
+    P.forEach(function (p, i) { var px = p[0] - cx0 + 0.5, py = p[1] - cy0 + 0.5; if (i) mx.lineTo(px, py); else mx.moveTo(px, py); });
+    mx.closePath(); mx.fill(); mx.stroke();
+    var md = mx.getImageData(0, 0, cw, ch).data;
+    for (var t = 0; t < mask.length; t++) mask[t] = md[t * 4 + 3] >= 128 ? 1 : 0;
+  }
+  var nMask = 0;
+  for (var a = 0; a < mask.length; a++) nMask += mask[a];
+  if (nMask < 5) return NaN;
+  // binary = crop < thresh, dilated with a 3x3 kernel inside the crop, counted under the mask
+  var bin = new Uint8Array(cw * ch);
+  for (var yy = 0; yy < ch; yy++) {
+    var row = (cy0 + yy) * W + cx0;
+    for (var xx = 0; xx < cw; xx++) bin[yy * cw + xx] = gd.gray[row + xx] < gd.thresh ? 1 : 0;
+  }
+  var black = 0;
+  for (var y2 = 0; y2 < ch; y2++) {
+    for (var x2 = 0; x2 < cw; x2++) {
+      if (!mask[y2 * cw + x2]) continue;
+      var hit = 0;
+      for (var dy = -1; dy <= 1 && !hit; dy++) {
+        var yy2 = y2 + dy; if (yy2 < 0 || yy2 >= ch) continue;
+        for (var dx = -1; dx <= 1; dx++) {
+          var xx2 = x2 + dx; if (xx2 < 0 || xx2 >= cw) continue;
+          if (bin[yy2 * cw + xx2]) { hit = 1; break; }
+        }
+      }
+      black += hit;
+    }
+  }
+  return black / nMask;
+}
+
+/* ---- preview state: values per box of the current image ---- */
+var boPreview = { on: false, imageUrl: null, values: new Map(), winners: new Set(), busy: false, timer: null, thresh: null };
+function scheduleBlackoutPreview() {
+  if (!boPreview.on) return;
+  clearTimeout(boPreview.timer);
+  boPreview.timer = setTimeout(runBlackoutPreview, 120);
+}
+async function runBlackoutPreview() {
+  var im = currentImage();
+  if (!boPreview.on || !im || !im.url) return;
+  if (boPreview.busy) { scheduleBlackoutPreview(); return; }
+  boPreview.busy = true;
+  try {
+    var gd = await grayForImage(im);
+    if (im !== currentImage()) return;
+    var values = new Map(), byGroup = {};
+    im.boxes.forEach(function (b) {
+      var bo = boxOption(b);
+      if (!bo) return;
+      var v = blackRatio(gd, b);
+      values.set(b.id, v);
+      var k = blackoutKey(bo);
+      (byGroup[k] = byGroup[k] || { mode: bo.mode, items: [] }).items.push({ id: b.id, v: v });
+    });
+    // per group: underline = max (darkest), crossout = min (least dark, i.e. not crossed out)
+    var winners = new Set();
+    Object.keys(byGroup).forEach(function (k) {
+      var g = byGroup[k], best = null;
+      if (g.items.length < 2) return;
+      g.items.forEach(function (it) {
+        if (isNaN(it.v)) return;
+        if (!best || (g.mode === "underline" ? it.v > best.v : it.v < best.v)) best = it;
+      });
+      if (best) winners.add(best.id);
+    });
+    boPreview.values = values; boPreview.winners = winners; boPreview.imageUrl = im.url; boPreview.thresh = gd.thresh;
+  } catch (err) {
+    console.warn("[sfrd-obb-annotator] blackout preview failed:", err);
+    toast("Blackout preview failed: " + err.message, "err");
+  } finally {
+    boPreview.busy = false;
+  }
+  requestRedraw();
+  renderBlackoutPanel();
+}
+function setBlackoutPreview(on) {
+  boPreview.on = !!on;
+  if (dom.boPreview) dom.boPreview.checked = boPreview.on;
+  if (!boPreview.on) { boPreview.values = new Map(); boPreview.winners = new Set(); requestRedraw(); renderBlackoutPanel(); }
+  else scheduleBlackoutPreview();
+}
+function drawBlackoutPreview(ctx, im) {
+  if (!boPreview.on || boPreview.imageUrl !== im.url || !boPreview.values.size) return;
+  ctx.font = "600 11px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  im.boxes.forEach(function (b) {
+    if (!boPreview.values.has(b.id)) return;
+    var v = boPreview.values.get(b.id), win = boPreview.winners.has(b.id);
+    var a = worldToScreen(b.bbox[2], b.bbox[1], im);
+    var txt = (isNaN(v) ? "n/a" : v.toFixed(3)) + (win ? " \u2713" : "");
+    var tw = ctx.measureText(txt).width + 8;
+    ctx.fillStyle = win ? "#48d597" : "rgba(20,22,26,0.85)";
+    ctx.fillRect(a[0] + 2, a[1], tw, 15);
+    ctx.fillStyle = win ? "#14161a" : "#e6e8eb";
+    ctx.fillText(txt, a[0] + 6, a[1] + 7.5);
+  });
+  ctx.textBaseline = "alphabetic";
+}
+
+/* ---- creating / editing choice groups (all undoable) ---- */
+function nextChoiceGroupName() {
+  var used = new Set(blackoutGroups().map(function (g) { return g.group; })), n = 1;
+  while (used.has("choice" + n)) n++;
+  return "choice" + n;
+}
+function classStateSnapshot() {
+  return {
+    classes: state.classes.slice(), vis: Object.assign({}, state.classVisible),
+    flags: state.classes.map(function (c) { return [c, c.blackout ? { mode: c.blackout.mode, group: c.blackout.group } : null]; })
+  };
+}
+function restoreClassState(sn) {
+  state.classes = sn.classes.slice();
+  state.classVisible = Object.assign({}, sn.vis);
+  sn.flags.forEach(function (e) { e[0].blackout = e[1] ? { mode: e[1].mode, group: e[1].group } : null; });
+  invalidateColorCache();
+}
+// mutate() may change classes, their flags and the labels of `boxes`
+function commitClassChange(boxes, mutate) {
+  var before = classStateSnapshot(), lb = boxes.map(function (b) { return b.labels.slice(); });
+  if (mutate() === false) { restoreClassState(before); boxes.forEach(function (b, i) { b.labels = lb[i]; }); return false; }
+  var after = classStateSnapshot(), la = boxes.map(function (b) { return b.labels.slice(); });
+  pushHistory({
+    undo: function () { restoreClassState(before); boxes.forEach(function (b, i) { b.labels = lb[i].slice(); }); },
+    redo: function () { restoreClassState(after); boxes.forEach(function (b, i) { b.labels = la[i].slice(); }); }
+  });
+  invalidateColorCache();
+  afterDataChange();
+  return true;
+}
+
+// mode: 'underline' | 'crossout'. With boxes selected, each selected box (in reading order) becomes
+// one option of the new group; without a selection only the option classes are created/flagged.
+// Option names that match an existing class reuse (and flag) that class.
+function createChoiceGroup(mode) {
+  if (!state.loaded) return;
+  var im = currentImage();
+  var boxes = im ? selectedBoxes(im) : [];
+  boxes.sort(function (a, b) { return readingCmp([a.bbox[1], a.bbox[0]], [b.bbox[1], b.bbox[0]]); });
+  var n = boxes.length;
+  if (n === 1) { toast("Select at least two boxes (one per option), or none to just create the option classes.", "err"); return; }
+  var what = mode === "underline" ? "underline (the underlined/circled option wins)" : "crossout (the option left NOT crossed out wins)";
+  var group = prompt("New " + what + " choice group.\n\nGroup name (e.g. the question):", nextChoiceGroupName());
+  if (group === null || !group.trim()) return;
+  group = group.trim();
+  var single = n && boxes.every(function (b) { return b.labels.length === 1; });
+  var cur = single ? boxes.map(function (b) { return classByCid(b.labels[0]).name; }) : null;
+  var def = (cur && cur.every(function (x, i) { return cur.indexOf(x) === i; })) ? cur.join(", ") :
+    n ? boxes.map(function (_, i) { return group + "_" + String.fromCharCode(97 + (i % 26)) + (i >= 26 ? i : ""); }).join(", ") :
+    group + "_yes, " + group + "_no";
+  var raw = prompt("Option classes of “" + group + "”, comma-separated" +
+    (n ? " — one per selected box, in reading order (" + n + "):" : ":") +
+    "\n(an existing class name reuses that class)", def);
+  if (raw === null) return;
+  var names = raw.split(",").map(function (x) { return x.trim(); }).filter(Boolean);
+  if (!names.length) return;
+  if (n && names.length !== n) { toast("Give exactly " + n + " option names (one per selected box).", "err"); return; }
+  if (names.some(function (x, i) { return names.indexOf(x) !== i; })) { toast("Option names must be different.", "err"); return; }
+  var clash = names.map(function (nm) { return state.classes.filter(function (c) { return c.name === nm; })[0]; })
+    .filter(function (c) { return c && c.blackout && (c.blackout.group !== group || c.blackout.mode !== mode); });
+  if (clash.length) { toast("“" + clash[0].name + "” is already an option of group “" + clash[0].blackout.group + "”.", "err"); return; }
+  commitClassChange(boxes, function () {
+    var cids = names.map(function (nm) {
+      var c = state.classes.filter(function (x) { return x.name === nm; })[0];
+      if (!c) { c = { cid: uid(), name: nm, blackout: null }; state.classes.push(c); state.classVisible[c.cid] = true; }
+      c.blackout = { mode: mode, group: group };
+      return c.cid;
+    });
+    boxes.forEach(function (b, i) { b.labels = [cids[i]]; });
+  });
+  toast("Created " + mode + " group “" + group + "” with " + names.length + " option(s)" + (n ? "; labeled the selected boxes" : "") + ".", "ok");
+}
+function renameChoiceGroup(g) {
+  var nn = prompt("Rename choice group “" + g.group + "” to:", g.group);
+  if (nn === null || !nn.trim() || nn.trim() === g.group) return;
+  nn = nn.trim();
+  commitClassChange([], function () { g.classes.forEach(function (c) { c.blackout = { mode: g.mode, group: nn }; }); });
+}
+function switchChoiceGroupMode(g) {
+  var m = g.mode === "underline" ? "crossout" : "underline";
+  commitClassChange([], function () { g.classes.forEach(function (c) { c.blackout = { mode: m, group: g.group }; }); });
+}
+function setClassChoice(c, bo) {
+  commitClassChange([], function () { c.blackout = bo; });
+}
+
+/* ---- panel ---- */
+function blackoutWarnings(im) {
+  var warn = [];
+  if (!im) return warn;
+  var perPath = {};
+  im.boxes.forEach(function (b) {
+    var path = sfrdLabelPath(b);
+    var optClass = state.classes.filter(function (c) { return b.labels.indexOf(c.cid) !== -1 && classBlackout(c); })[0];
+    var bo = boxOption(b);
+    if (optClass && !bo) warn.push("The box labeled “" + path + "” is not treated as an option: SfRD looks at the first label, so move “" + optClass.name + "” above the other classes or remove the other labels.");
+    if (!bo) return;
+    perPath[path] = (perPath[path] || 0) + 1;
+    if (b.li != null) warn.push("“" + path + "” is inside a line item: in SfRD-OBB all line items would share one choice group.");
+  });
+  Object.keys(perPath).forEach(function (p) { if (perPath[p] > 1) warn.push(perPath[p] + " boxes are labeled “" + p + "” on this image; SfRD keeps a single value per label (the last box)."); });
+  blackoutGroups().forEach(function (g) {
+    if (g.classes.length < 2) warn.push("Group “" + g.group + "” has only one option — SfRD only decides groups with 2+ options.");
+  });
+  var looks = state.classes.filter(function (c) { return !classBlackout(c) && inbandBlackout(c.name); });
+  if (looks.length) warn.push("Regular class(es) " + looks.slice(0, 3).map(function (c) { return "“" + c.name + "”"; }).join(", ") + " start with __ or ||, which SfRD reads as a choice option in SfRD-OBB files.");
+  return warn.filter(function (w, i, arr) { return arr.indexOf(w) === i; });
+}
+
+function renderBlackoutPanel() {
+  var host = dom.boList;
+  if (!host) return;
+  host.innerHTML = "";
+  var groups = blackoutGroups();
+  dom.boCount.textContent = groups.length;
+  var im = currentImage();
+  var sel = im ? selectedBoxes(im).length : 0;
+  dom.btnBoUnderline.title = sel >= 2 ? "Make the " + sel + " selected boxes one underline choice group" : "Create an underline choice group (select its option boxes first to label them in one go)";
+  dom.btnBoCrossout.title = sel >= 2 ? "Make the " + sel + " selected boxes one crossout choice group" : "Create a crossout choice group (select its option boxes first to label them in one go)";
+  if (boPreview.on && boPreview.thresh != null && im && boPreview.imageUrl === im.url) {
+    host.appendChild(el("div", "bo-note", "Otsu threshold " + boPreview.thresh + " · raw black ratio per box; SfRD also subtracts each option’s collection-wide baseline before choosing."));
+  }
+  if (!groups.length) {
+    host.appendChild(el("div", "sel-empty", "No choice groups yet. Select the option boxes of one question and click + Underline or + Crossout."));
+  }
+  groups.forEach(function (g) {
+    var head = el("div", "bo-head");
+    head.appendChild(el("span", "bo-tag " + g.mode, g.mode === "underline" ? "U" : "X"));
+    var gn = el("span", "bo-gname", g.group);
+    gn.title = g.mode === "underline" ? "underline · the darkest option wins" : "crossout · the least dark option (not crossed out) wins";
+    head.appendChild(gn);
+    var sw = el("span", "gact", "⇄"); sw.title = "Switch to " + (g.mode === "underline" ? "crossout" : "underline");
+    sw.addEventListener("click", function () { switchChoiceGroupMode(g); });
+    var rn = el("span", "gact", "✎"); rn.title = "Rename group";
+    rn.addEventListener("click", function () { renameChoiceGroup(g); });
+    head.appendChild(sw); head.appendChild(rn);
+    host.appendChild(head);
+    g.classes.forEach(function (c) {
+      var row = el("div", "bo-row");
+      var swc = el("span", "swatch"); swc.style.background = classColorCache(c.cid);
+      row.appendChild(swc);
+      row.appendChild(el("span", "name", c.name));
+      var onImg = im ? im.boxes.filter(function (b) { var o = boxOption(b); return o && o.cls === c; }) : [];
+      var val = "", win = false;
+      if (boPreview.on && im && boPreview.imageUrl === im.url && onImg.length) {
+        var b0 = onImg[onImg.length - 1];
+        var v = boPreview.values.get(b0.id);
+        val = v === undefined ? "" : isNaN(v) ? "n/a" : v.toFixed(3);
+        win = boPreview.winners.has(b0.id);
+      }
+      var vEl = el("span", "bo-val" + (win ? " win" : ""), val ? val + (win ? " ✓" : "") : (onImg.length ? "" : "—"));
+      vEl.title = onImg.length ? onImg.length + " box(es) on this image" : "no box of this option on this image";
+      row.appendChild(vEl);
+      var un = el("span", "gact gdel", "✕"); un.title = "Not an option any more (keeps the class as a regular field)";
+      un.addEventListener("click", function (e) { e.stopPropagation(); setClassChoice(c, null); });
+      row.appendChild(un);
+      row.title = "Click: select its box(es) on this image";
+      row.addEventListener("click", function (e) { selectClassBoxes(c.cid, e.shiftKey || e.ctrlKey || e.metaKey); });
+      host.appendChild(row);
+    });
+  });
+  blackoutWarnings(im).forEach(function (w) { host.appendChild(el("div", "bo-warn", "⚠ " + w)); });
+}
+
+/* ----------------------------------------------------------------- *
  *  CLASS LIST PANEL
  * ----------------------------------------------------------------- */
 function classUsageCount(cid) {
@@ -2710,6 +3347,12 @@ function renderClassList() {
     });
     row.appendChild(swatchWrap);
 
+    var boC = classBlackout(c);
+    if (boC) {
+      var tag = el("span", "bo-tag " + boC.mode, boC.mode === "underline" ? "U" : "X");
+      tag.title = boC.mode + " option of choice group \u201c" + boC.group + "\u201d";
+      row.appendChild(tag);
+    }
     var name = el("input", "cname");
     name.value = c.name;
     name.spellcheck = false;
@@ -2782,7 +3425,7 @@ function moveClass(from, to) {
 
 function addClass() {
   var name = "class_" + (state.classes.length);
-  var c = { cid: uid(), name: name };
+  var c = { cid: uid(), name: name, blackout: null };
   state.classes.push(c);
   state.classVisible[c.cid] = true;
   pushHistory({
@@ -2860,12 +3503,66 @@ function deleteClass(cid) {
 /* ----------------------------------------------------------------- *
  *  IMAGE LIST PANEL
  * ----------------------------------------------------------------- */
+var collapsedGroups = new Set(); // template groups folded in the image list (view state only)
+var UNGROUPED_KEY = "\u0000ungrouped";
+
 function renderImageList() {
   var host = dom.imageList;
   host.innerHTML = "";
   dom.imgCount.textContent = state.images.length;
-  state.images.forEach(function (im, i) {
-    var row = el("div", "img-row" + (i === state.currentImageIndex ? " active" : ""));
+  var groups = usedTemplateGroups();
+  if (!groups.length) {
+    state.images.forEach(function (im, i) { host.appendChild(imageListRow(im, i, false)); });
+  } else {
+    var members = {}, ungrouped = [];
+    groups.forEach(function (g) { members[g] = []; });
+    state.images.forEach(function (im, i) {
+      if (im.group && members[im.group]) members[im.group].push(i); else ungrouped.push(i);
+    });
+    groups.forEach(function (g) { appendGroup(host, g, members[g]); });
+    if (ungrouped.length) appendGroup(host, null, ungrouped);
+  }
+  syncImageGroupControls();
+  updateNoImagesHint();
+  syncTcButtons();
+}
+
+function appendGroup(host, g, idxs) {
+  var key = g === null ? UNGROUPED_KEY : g;
+  var folded = collapsedGroups.has(key);
+  var hasCurrent = idxs.indexOf(state.currentImageIndex) !== -1;
+  var head = el("div", "grp-row" + (hasCurrent ? " has-current" : ""));
+  head.appendChild(el("span", "caret", folded ? "\u25B8" : "\u25BE"));
+  var nm = el("span", "gname", g === null ? "Ungrouped" : g);
+  head.appendChild(nm);
+  var nBoxes = idxs.reduce(function (s2, i) { return s2 + (state.images[i].boxes ? state.images[i].boxes.length : 0); }, 0);
+  var cnt = el("span", "count", idxs.length + " img");
+  cnt.title = idxs.length + " image(s), " + nBoxes + " box(es)";
+  head.appendChild(cnt);
+  if (g !== null) {
+    var ren = el("span", "gact", "\u270E"); ren.title = "Rename template group";
+    ren.addEventListener("click", function (e) { e.stopPropagation(); renameTemplateGroup(g); });
+    var del = el("span", "gact gdel", "\u2715"); del.title = "Dissolve group (images stay, ungrouped)";
+    del.addEventListener("click", function (e) { e.stopPropagation(); dissolveTemplateGroup(g); });
+    head.appendChild(ren); head.appendChild(del);
+    head.title = "Template group (SfRD component). Click to fold; double-click to rename.";
+    head.addEventListener("dblclick", function (e) { e.stopPropagation(); renameTemplateGroup(g); });
+  }
+  head.addEventListener("click", function () {
+    if (collapsedGroups.has(key)) collapsedGroups.delete(key); else collapsedGroups.add(key);
+    renderImageList();
+  });
+  host.appendChild(head);
+  if (!folded) idxs.forEach(function (i) { host.appendChild(imageListRow(state.images[i], i, true)); });
+}
+
+function imageListRow(im, i, indented) {
+    var row = el("div", "img-row" + (i === state.currentImageIndex ? " active" : "") + (indented ? " in-group" : ""));
+    if (im.rank != null) {
+      var rk = el("span", "rank", "p" + im.rank);
+      rk.title = "Template suggestion rank (p0 = most central page of the component)";
+      row.appendChild(rk);
+    }
     var name = el("span", "name", im.name);
     var count = el("span", "count", String(im.boxes ? im.boxes.length : 0));
     var nLi = im.boxes ? effectiveLineItems(im).length : 0;
@@ -2874,11 +3571,110 @@ function renderImageList() {
     del.title = "Remove image from project";
     del.addEventListener("click", function (e) { e.stopPropagation(); removeImage(i); });
     row.appendChild(name); row.appendChild(count); row.appendChild(del);
+    row.title = im.name + (im.group ? "  \u00b7  template group " + im.group : "");
     row.addEventListener("click", function () { switchToImage(i); });
-    host.appendChild(row);
+    return row;
+}
+
+/* ---- template group editing (all undoable) ---- */
+function nextTemplateGroupName() {
+  var n = 0, used = usedTemplateGroups();
+  while (used.indexOf("component" + n) !== -1) n++;
+  return "component" + n;
+}
+function groupStateSnapshot() {
+  return { groups: state.templateGroups.slice(), images: state.images.map(function (im) { return [im, im.group, im.rank]; }) };
+}
+function restoreGroupState(sn) {
+  state.templateGroups = sn.groups.slice();
+  sn.images.forEach(function (e) { e[0].group = e[1]; e[0].rank = e[2]; });
+}
+function commitGroupChange(mutate) {
+  var before = groupStateSnapshot();
+  if (mutate() === false) return;
+  var after = groupStateSnapshot();
+  pushHistory({ undo: function () { restoreGroupState(before); }, redo: function () { restoreGroupState(after); } });
+  afterDataChange();
+}
+function setCurrentImageGroup(value) {
+  var im = currentImage();
+  if (!im) return;
+  var target = value;
+  if (value === "__new__") {
+    target = prompt("Name of the new template group:", nextTemplateGroupName());
+    if (target === null) { syncImageGroupControls(); return; }
+    target = target.trim();
+    if (!target) { syncImageGroupControls(); return; }
+  }
+  if (target === "") target = null;
+  if (target === im.group) return;
+  commitGroupChange(function () {
+    if (target && state.templateGroups.indexOf(target) === -1) state.templateGroups.push(target);
+    im.group = target;
+    im.rank = null; // a manual move has no suggestion rank
   });
-  updateNoImagesHint();
-  syncTcButtons();
+}
+function renameTemplateGroup(g) {
+  var nn = prompt("Rename template group \u201c" + g + "\u201d to:", g);
+  if (nn === null) return;
+  nn = nn.trim();
+  if (!nn || nn === g) return;
+  if (usedTemplateGroups().indexOf(nn) !== -1 && !confirm("A group named \u201c" + nn + "\u201d already exists. Merge \u201c" + g + "\u201d into it?")) return;
+  commitGroupChange(function () {
+    state.templateGroups = collectGroupOrder(state.images, state.templateGroups).map(function (x) { return x === g ? nn : x; })
+      .filter(function (x, i, arr) { return arr.indexOf(x) === i; });
+    state.images.forEach(function (im) { if (im.group === g) im.group = nn; });
+  });
+  if (collapsedGroups.delete(g)) collapsedGroups.add(nn);
+}
+function dissolveTemplateGroup(g) {
+  commitGroupChange(function () {
+    state.templateGroups = state.templateGroups.filter(function (x) { return x !== g; });
+    state.images.forEach(function (im) { if (im.group === g) { im.group = null; im.rank = null; } });
+  });
+}
+
+// Copy the current image's boxes (normalized geometry, labels, line items, flags) onto every other
+// image of its template group, replacing what is there -- the pages of a group share one template.
+function copyBoxesToTemplateGroup() {
+  var src = currentImage();
+  if (!src || !src.group) { toast("Put this image in a template group first.", "err"); return; }
+  var targets = state.images.filter(function (im) { return im !== src && im.group === src.group; });
+  if (!targets.length) { toast("No other images in \u201c" + src.group + "\u201d.", "err"); return; }
+  var nonEmpty = targets.filter(function (im) { return im.boxes.length; }).length;
+  if (!confirm("Copy this image\u2019s " + src.boxes.length + " box(es) to the " + targets.length + " other image(s) of \u201c" + src.group + "\u201d?" +
+      (nonEmpty ? "\n\n" + nonEmpty + " of them already have boxes, which will be REPLACED (undo with Ctrl+Z)." : ""))) return;
+  var order = effectiveLineItems(src).map(function (li) { return li.id; });
+  var recs = targets.map(function (im) {
+    var before = { boxes: im.boxes, lineItems: im.lineItems.slice() };
+    var liMap = new Map(), lineItems = [];
+    order.forEach(function (id) { var nid = im.nextLiId++; liMap.set(id, nid); lineItems.push(nid); });
+    var boxes = src.boxes.map(function (b) {
+      return makeBox(im, b.pts.slice(), b.labels.slice(), { li: b.li != null && liMap.has(b.li) ? liMap.get(b.li) : null, empty: b.empty, text: b.text });
+    });
+    return { im: im, before: before, after: { boxes: boxes, lineItems: lineItems } };
+  });
+  function apply(which) { recs.forEach(function (r) { r.im.boxes = r[which].boxes; r.im.lineItems = r[which].lineItems.slice(); }); }
+  apply("after");
+  pushHistory({ undo: function () { apply("before"); }, redo: function () { apply("after"); } });
+  afterDataChange();
+  toast("Copied " + src.boxes.length + " box(es) to " + targets.length + " image(s) of \u201c" + src.group + "\u201d.", "ok");
+}
+
+function syncImageGroupControls() {
+  var sel = dom.imgGroupSelect;
+  if (!sel) return;
+  var im = currentImage();
+  sel.innerHTML = "";
+  var none = el("option", null, "\u2014 none \u2014"); none.value = ""; sel.appendChild(none);
+  usedTemplateGroups().forEach(function (g) { var o = el("option", null, g); o.value = g; sel.appendChild(o); });
+  var nw = el("option", null, "+ new group\u2026"); nw.value = "__new__"; sel.appendChild(nw);
+  sel.value = im && im.group ? im.group : "";
+  sel.disabled = !im;
+  var peers = im && im.group ? state.images.filter(function (x) { return x !== im && x.group === im.group; }).length : 0;
+  dom.btnCopyToGroup.disabled = !peers;
+  dom.btnCopyToGroup.title = peers ? "Copy this image\u2019s boxes to the " + peers + " other image(s) of \u201c" + im.group + "\u201d (replaces theirs)" :
+    "Copy this image\u2019s boxes to the other images of its template group";
 }
 
 function updateNoImagesHint() {
@@ -2896,6 +3692,8 @@ function switchToImage(i) {
   dom.mainImage.style.height = im.height + "px";
   renderImageList();
   syncSelectionPanels();
+  renderBlackoutPanel();
+  scheduleBlackoutPreview();
   requestAnimationFrame(fitToWindow);
   scheduleAutosave(false);
 }
@@ -2916,6 +3714,7 @@ function clearViewportForEmptyProject() {
 
 function initBlankProject(name) {
   var c = { cid: uid(), name: "object" };
+  state.templateGroups = [];
   state.classes = [c];
   state.classVisible = {};
   state.classVisible[c.cid] = true;
@@ -2953,11 +3752,17 @@ function newProject() {
   toast("New project started. Add images to begin.", "ok");
 }
 
+// items: File objects, or {file, path} (path keeps folder names, e.g. component3/p0_x.jpg from an
+// SfRD template suggestion folder, which puts the image into template group "component3").
 async function addImagesFromFiles(fileList) {
-  var files = Array.from(fileList || []).filter(function (f) {
-    return /^image\//.test(f.type) || /\.(jpe?g|png|bmp|webp|gif)$/i.test(f.name);
+  var files = Array.from(fileList || []).map(function (f) {
+    return f instanceof Blob ? { file: f, path: f.webkitRelativePath || f.name } : f;
+  }).filter(function (it) {
+    return it && it.file && !/(^|\/)__MACOSX\//.test(it.path) &&
+      (/^image\//.test(it.file.type) || /\.(jpe?g|png|bmp|webp|gif)$/i.test(it.file.name || it.path));
   });
   if (!files.length) { toast("No image files found in the selection.", "err"); return; }
+  var groupsBefore = state.templateGroups ? state.templateGroups.slice() : [];
 
   if (!state.loaded) initBlankProject("annotations");
 
@@ -2970,7 +3775,8 @@ async function addImagesFromFiles(fileList) {
   async function worker() {
     while (idx < files.length) {
       var myIdx = idx++;
-      var file = files[myIdx];
+      var item = files[myIdx], file = item.file;
+      var tinfo = templateInfoFromPath(item.path);
       try {
         var typedBlob = file.type ? file : file.slice(0, file.size, guessMime(file.name));
         var url = URL.createObjectURL(typedBlob);
@@ -2993,7 +3799,8 @@ async function addImagesFromFiles(fileList) {
           name: finalName, path: finalName,
           width: dims.w, height: dims.h,
           blob: typedBlob, url: url,
-          boxes: [], nextBoxId: 1, lineItems: [], nextLiId: 1
+          boxes: [], nextBoxId: 1, lineItems: [], nextLiId: 1,
+          group: tinfo.group, rank: tinfo.rank, _order: myIdx
         });
       } catch (err) {
         console.error("[sfrd-obb-annotator] failed to add image", file.name, err);
@@ -3005,15 +3812,22 @@ async function addImagesFromFiles(fileList) {
   for (var w = 0; w < CONC; w++) workers.push(worker());
   await Promise.all(workers);
 
-  added.forEach(function (im) { state.images.push(im); });
+  // keep selection order, then by group/rank, so suggestion folders come in in a sensible order
+  added.sort(function (a, b) { return a._order - b._order; });
+  added = sortImagesByGroup(added, collectGroupOrder(added, []));
+  added.forEach(function (im) { delete im._order; state.images.push(im); });
+  var groupsAfter = collectGroupOrder(state.images, groupsBefore);
+  state.templateGroups = groupsAfter.slice();
   var addedNames = added.map(function (im) { return im.name; });
   pushHistory({
     undo: function () {
       state.images = state.images.filter(function (im) { return addedNames.indexOf(im.name) === -1; });
+      state.templateGroups = groupsBefore.slice();
       if (state.currentImageIndex >= state.images.length) state.currentImageIndex = state.images.length - 1;
     },
     redo: function () {
       added.forEach(function (im) { state.images.push(im); });
+      state.templateGroups = groupsAfter.slice();
     }
   });
 
@@ -3021,7 +3835,61 @@ async function addImagesFromFiles(fileList) {
   finishProjectInit();
   if (wasEmpty && state.images.length) switchToImage(0);
   scheduleAutosave(true);
-  toast("Added " + added.length + " image(s).", "ok");
+  var nG = added.filter(function (im) { return im.group; }).length;
+  toast("Added " + added.length + " image(s)" + (nG ? " (" + nG + " into template groups)" : "") + ".", "ok");
+}
+
+// Image entries of a zip (e.g. a zipped suggested_templates folder) added to the current project.
+async function addImagesFromZipFile(file) {
+  showLoading("Reading zip\u2026", file.name);
+  try {
+    var zip = await JSZip.loadAsync(file);
+    var items = await zipImageItems(zip);
+    hideLoading();
+    await addImagesFromFiles(items);
+  } catch (err) { hideLoading(); console.error(err); toast("Failed to read zip: " + err.message, "err"); }
+}
+async function zipImageItems(zip) {
+  var items = [];
+  var paths = Object.keys(zip.files).filter(function (p) {
+    return !zip.files[p].dir && !/(^|\/)__MACOSX\//.test(p) && /\.(jpe?g|png|bmp|webp|gif)$/i.test(p);
+  });
+  for (var i = 0; i < paths.length; i++) {
+    var blob = await zip.files[paths[i]].async("blob");
+    var nm = pickBaseName(paths[i]);
+    items.push({ file: new File([blob], nm, { type: guessMime(nm) }), path: paths[i] });
+  }
+  return items;
+}
+
+// Recursively collect files from a drag & drop (folders included), keeping their relative paths.
+async function filesFromDataTransfer(dt) {
+  var entries = [];
+  Array.from(dt.items || []).forEach(function (it) {
+    var en = it.webkitGetAsEntry ? it.webkitGetAsEntry() : null;
+    if (en) entries.push(en);
+  });
+  if (!entries.length) return { items: Array.from(dt.files || []).map(function (f) { return { file: f, path: f.name }; }), hadDir: false };
+  var out = [], hadDir = false;
+  async function walk(entry, prefix) {
+    if (entry.isFile) {
+      var f = await new Promise(function (res, rej) { entry.file(res, rej); });
+      out.push({ file: f, path: prefix + f.name });
+    } else if (entry.isDirectory) {
+      hadDir = true;
+      var reader = entry.createReader();
+      for (;;) {
+        var batch = await new Promise(function (res, rej) { reader.readEntries(res, rej); });
+        if (!batch.length) break;
+        for (var i = 0; i < batch.length; i++) await walk(batch[i], prefix + entry.name + "/");
+      }
+    }
+  }
+  for (var k = 0; k < entries.length; k++) await walk(entries[k], "");
+  return { items: out, hadDir: hadDir };
+}
+function looksLikeProject(items) {
+  return items.some(function (it) { return /(^|\/)(annotations\.json|classes\.txt|dataset\.jsonl(\.gz)?)$/.test(it.path); });
 }
 
 function removeImage(i) {
@@ -3074,6 +3942,13 @@ function syncSelectionPanels() {
     if (box) {
       var info = el("div", null);
       var liIdx = box.li != null ? lineItemIndexMap(im).get(box.li) : undefined;
+      if (box.labels.length) {
+        var pathEl = el("div", "sfrd-path", "SfRD label: " + sfrdLabelPath(box));
+        var bo1 = boxOption(box);
+        if (bo1) pathEl.textContent += "  (" + bo1.mode + " option of \u201c" + bo1.group + "\u201d)";
+        pathEl.title = "SfRD joins a box's labels with -> in class-list order; this is its output column name";
+        info.appendChild(pathEl);
+      }
       info.appendChild(el("div", null, "Box #" + box.id + "  \u00b7  " + (box.labels.length ? box.labels.length + " label(s)" : "unlabeled") +
         (liIdx !== undefined ? "  \u00b7  line item #" + liIdx : "") + (box.empty ? "  \u00b7  empty" : "")));
       var grid = el("div", "coord-grid");
@@ -3110,6 +3985,7 @@ function syncSelectionPanels() {
 
   renderLabelChecklist();
   renderLineItemList();
+  renderBlackoutPanel();
 }
 
 function renderLabelChecklist() {
@@ -3425,6 +4301,10 @@ function initTableCellUI() {
     return;
   }
   dom.tcType.addEventListener("change", updateTcBadge);
+  $("#tcHead").addEventListener("click", function () {
+    var f = $("#tcForm"); f.hidden = !f.hidden;
+    $("#tcCaret").textContent = f.hidden ? "\u25B8" : "\u25BE";
+  });
   dom.tcUseLayout.addEventListener("change", function () { dom.tcLayoutThrRow.hidden = !dom.tcUseLayout.checked; });
   dom.btnDetectCells.addEventListener("click", function () { runCellDetection(false); });
   dom.btnDetectAll.addEventListener("click", function () { runCellDetection(true); });
@@ -3468,9 +4348,36 @@ function wireEvents() {
 
   dom.btnAddImages.addEventListener("click", function () { dom.imageFilesInput.click(); });
   dom.imageFilesInput.addEventListener("change", function (e) {
-    if (e.target.files && e.target.files.length) addImagesFromFiles(e.target.files);
+    var fl = Array.from(e.target.files || []);
     e.target.value = "";
+    var zips = fl.filter(function (f) { return /\.zip$/i.test(f.name); });
+    var imgs = fl.filter(function (f) { return !/\.zip$/i.test(f.name); });
+    (async function () {
+      if (imgs.length) await addImagesFromFiles(imgs);
+      for (var z = 0; z < zips.length; z++) await addImagesFromZipFile(zips[z]);
+    })();
   });
+  dom.btnAddFolder.addEventListener("click", function () { dom.addFolderInput.click(); });
+  dom.addFolderInput.addEventListener("change", function (e) {
+    var fl = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (fl.length) addImagesFromFiles(fl.map(function (f) { return { file: f, path: f.webkitRelativePath || f.name }; }));
+  });
+  dom.btnOpenFolder.addEventListener("click", function () { dom.folderInput.click(); });
+  var bof2 = $("#btnOpenFolder2");
+  if (bof2) bof2.addEventListener("click", function () { dom.folderInput.click(); });
+  dom.folderInput.addEventListener("change", function (e) {
+    var fl = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!fl.length) return;
+    var items = fl.map(function (f) { return { file: f, path: f.webkitRelativePath || f.name }; });
+    loadFolderFiles(items, (items[0].path.split("/")[0]) || "folder");
+  });
+  dom.imgGroupSelect.addEventListener("change", function () { var v = dom.imgGroupSelect.value; dom.imgGroupSelect.blur(); setCurrentImageGroup(v); });
+  dom.btnCopyToGroup.addEventListener("click", copyBoxesToTemplateGroup);
+  dom.btnBoUnderline.addEventListener("click", function () { createChoiceGroup("underline"); });
+  dom.btnBoCrossout.addEventListener("click", function () { createChoiceGroup("crossout"); });
+  dom.boPreview.addEventListener("change", function () { setBlackoutPreview(dom.boPreview.checked); dom.boPreview.blur(); });
 
   dom.projectNameInput.addEventListener("change", function () {
     state.projectName = dom.projectNameInput.value.trim() || "annotations";
@@ -3528,16 +4435,26 @@ function wireEvents() {
     dragCounter = Math.max(0, dragCounter - 1);
     if (dragCounter === 0) dropOverlay.hidden = true;
   });
+  // Drop: a .zip opens a project; a folder opens a project if it holds annotations (annotations.json,
+  // classes.txt, dataset.jsonl), otherwise its images are added (template groups taken from
+  // component<i> folders) -- or opened as a new project when nothing is loaded yet.
   window.addEventListener("drop", function (e) {
     e.preventDefault();
     dragCounter = 0; dropOverlay.hidden = true;
-    var dropped = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
-    if (!dropped.length) return;
-    var zipFile = dropped.find(function (f) { return /\.zip$/i.test(f.name); });
-    if (zipFile) { loadZipFile(zipFile); return; }
-    var imgFiles = dropped.filter(function (f) { return /^image\//.test(f.type) || /\.(jpe?g|png|bmp|webp|gif)$/i.test(f.name); });
-    if (imgFiles.length) { addImagesFromFiles(imgFiles); return; }
-    toast("Drop a .zip project, or image files to add them.", "err");
+    if (!e.dataTransfer) return;
+    filesFromDataTransfer(e.dataTransfer).then(function (res) {
+      var items = res.items;
+      if (!items.length) return;
+      var zipItem = items.find(function (it) { return /\.zip$/i.test(it.path); });
+      if (zipItem && !res.hadDir) { loadZipFile(zipItem.file); return; }
+      if (res.hadDir && (looksLikeProject(items) || !state.loaded)) {
+        loadFolderFiles(items, items[0].path.split("/")[0] || "folder");
+        return;
+      }
+      var imgs = items.filter(function (it) { return /\.(jpe?g|png|bmp|webp|gif)$/i.test(it.path); });
+      if (imgs.length) { addImagesFromFiles(imgs); return; }
+      toast("Drop a project (.zip or folder), or image files / folders to add them.", "err");
+    }).catch(function (err) { console.error(err); toast("Could not read the dropped files: " + err.message, "err"); });
   });
 
   window.addEventListener("beforeunload", function (e) {
@@ -3570,6 +4487,18 @@ function initHelp() {
       [K("Esc"), "Clear selection"],
       ["Click a class's count", "Select that class's boxes on this image (" + K("Shift") + " adds)"]
     ]) +
+    "<h4>Template groups (SfRD template suggestions)</h4>" + rows([
+      ["Open Folder / + Folder", "Load SfRD\u2019s suggested_templates folder (or a zip of it): each component&lt;i&gt; folder becomes a template group, p&lt;n&gt;_ is the rank"],
+      ["Template (left panel)", "Move the current image to another group, or + new group"],
+      ["Copy boxes &rarr; group", "Copy this image\u2019s boxes to the other images of its group (replaces theirs; undoable)"],
+      ["Group header", "Click folds; \u270E or double-click renames; \u2715 dissolves the group"]
+    ]) +
+    "<h4>Blackout choices (SfRD underline / crossout)</h4>" + rows([
+      ["+ Underline / + Crossout", "Select a question\u2019s option boxes, then create a choice group: you name the group and its option classes, which are flagged as options and assigned in reading order"],
+      ["Blackout panel", "\u21C4 switches a group between underline and crossout, \u270E renames it, \u2715 turns an option back into a regular class"],
+      [K("K"), "Preview SfRD\u2019s black-pixel ratio in every option box of this image; \u2713 marks the option SfRD would pick on this page"],
+      ["Selection panel", "Shows the SfRD label (labels joined by -&gt;) of a box, i.e. its output column"]
+    ]) +
     "<h4>Line items &amp; field flags</h4>" + rows([
       [K("G"), "Group the selected boxes into a new line item (numbered in reading order)"],
       [K("Shift") + "+" + K("G"), "Remove the selected boxes from their line item"],
@@ -3593,8 +4522,8 @@ function initHelp() {
     "<h4>View &amp; file</h4>" + rows([
       ["Scroll", "Zoom around the cursor (" + K("+") + " / " + K("-") + " also work)"],
       [K("Space") + " + drag, middle/right drag", "Pan"],
-      [K("Ctrl") + "+" + K("S"), "Save zip in the format chosen next to Save (SfRD-OBB or VRDU)"],
-      ["Open Zip", "Opens either format \u2014 a zip containing dataset.jsonl is read as VRDU"]
+      [K("Ctrl") + "+" + K("S"), "Save zip in the format chosen next to Save (SfRD JSON or SfRD-OBB)"],
+      ["Open Zip / Folder", "Opens SfRD JSON, SfRD-OBB (YOLO-OBB) or VRDU projects, or plain images; drag &amp; drop works too"]
     ]);
 }
 
@@ -3612,6 +4541,11 @@ document.addEventListener("DOMContentLoaded", function () {
     btnLineItems: $("#btnLineItems"), liList: $("#liList"), liCount: $("#liCount"),
     btnLiGroup: $("#btnLiGroup"), btnLiSort: $("#btnLiSort"),
     btnAddImages: $("#btnAddImages"), imageFilesInput: $("#imageFilesInput"),
+    btnAddFolder: $("#btnAddFolder"), addFolderInput: $("#addFolderInput"),
+    btnOpenFolder: $("#btnOpenFolder"), folderInput: $("#folderInput"),
+    imgGroupSelect: $("#imgGroupSelect"), btnCopyToGroup: $("#btnCopyToGroup"),
+    boList: $("#boList"), boCount: $("#boCount"), boPreview: $("#boPreview"),
+    btnBoUnderline: $("#btnBoUnderline"), btnBoCrossout: $("#btnBoCrossout"),
     projectNameInput: $("#projectNameInput"), noImagesHint: $("#noImagesHint"),
     autosaveStatus: $("#autosaveStatus"), btnClearAutosave: $("#btnClearAutosave"),
     restoreBanner: $("#restoreBanner"), restoreBannerText: $("#restoreBannerText"),

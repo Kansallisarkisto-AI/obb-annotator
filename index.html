@@ -13,13 +13,15 @@
   <header id="topbar">
     <div class="brand">SfRD OBB Annotator</div>
 
-    <button id="btnLoad" class="btn">Open Zip&hellip;</button>
+    <button id="btnLoad" class="btn" title="Open a project zip: SfRD JSON, SfRD-OBB (YOLO-OBB), VRDU, or a zip of images / SfRD template suggestions">Open Zip&hellip;</button>
     <input type="file" id="fileInput" accept=".zip" hidden>
+    <button id="btnOpenFolder" class="btn" title="Open a project folder, or a folder of images such as SfRD's suggested_templates (component folders become template groups)">Open Folder&hellip;</button>
+    <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
     <button id="btnNewProject" class="btn">New Project</button>
     <button id="btnSave" class="btn primary" disabled title="Save zip in the selected format (Ctrl+S)">Save Zip</button>
     <select id="saveFormat" class="fmt-select" disabled title="Format used by Save Zip / Ctrl+S">
-      <option value="sfrd" title="classes.txt + labels/*.txt (line items collapsed to field_N classes)">SfRD-OBB</option>
-      <option value="vrdu" title="main/dataset.jsonl + meta.json, mentions extended with obb and empty">VRDU</option>
+      <option value="json" title="annotations.json + images/: human-readable, everything named (recommended)">SfRD JSON</option>
+      <option value="sfrd" title="classes.txt + labels/*.txt, YOLO-OBB compatible (line items collapsed to field_N classes)">SfRD-OBB</option>
     </select>
 
     <div class="sep"></div>
@@ -72,10 +74,17 @@
           <input id="projectNameInput" type="text" value="" placeholder="annotations" disabled>
         </div>
         <h3>Images <span id="imgCount" class="badge"></span>
-          <button id="btnAddImages" class="small" title="Add image files to this project">+ Add</button>
-          <input type="file" id="imageFilesInput" accept="image/*" multiple hidden>
+          <button id="btnAddImages" class="small" title="Add image files (or a zip of images, e.g. zipped SfRD template suggestions) to this project">+ Add</button>
+          <button id="btnAddFolder" class="small" title="Add a folder of images, e.g. SfRD's suggested_templates (component folders become template groups)">+ Folder</button>
+          <input type="file" id="imageFilesInput" accept="image/*,.zip" multiple hidden>
+          <input type="file" id="addFolderInput" webkitdirectory directory multiple hidden>
         </h3>
         <div id="imageList" class="list"></div>
+        <div class="img-group-row">
+          <label for="imgGroupSelect" title="Template group of the current image (SfRD template suggestion component)">Template</label>
+          <select id="imgGroupSelect" disabled></select>
+          <button id="btnCopyToGroup" class="small" disabled>Copy boxes &rarr; group</button>
+        </div>
       </section>
       <section class="panel-block grow-block">
         <h3>Classes <span id="classCount" class="badge"></span>
@@ -101,9 +110,10 @@
       <div id="emptyState">
         <div class="empty-card">
           <h2>SfRD OBB Annotator</h2>
-          <p>Open an SfRD&#8209;OBB (Label&nbsp;Studio&#8209;style OBB) or VRDU export (.zip) to begin, or start a brand new project.</p>
-          <p class="hint">SfRD&#8209;OBB: <code>classes.txt</code>, <code>notes.json</code>, <code>images/</code>, <code>labels/</code><br>VRDU: <code>main/dataset.jsonl</code>, <code>main/meta.json</code>, <code>main/images/</code></p>
+          <p>Open a project (SfRD JSON, SfRD&#8209;OBB / YOLO&#8209;OBB, or VRDU) as a zip or folder, open SfRD&rsquo;s <code>suggested_templates</code> folder to start annotating templates, or start a brand new project.</p>
+          <p class="hint">SfRD JSON: <code>annotations.json</code> + <code>images/</code> &middot; SfRD&#8209;OBB: <code>classes.txt</code>, <code>images/</code>, <code>labels/</code> &middot; VRDU (import): <code>main/dataset.jsonl</code></p>
           <button id="btnLoad2" class="btn primary big">Open Zip&hellip;</button>
+          <button id="btnOpenFolder2" class="btn big">Open Folder&hellip;</button>
           <button id="btnNewProject2" class="btn big">New Project</button>
           <p class="hint">or drag &amp; drop a .zip / image files anywhere on this page</p>
         </div>
@@ -127,9 +137,18 @@
         </h3>
         <div id="liList" class="list"></div>
       </section>
+      <section class="panel-block" id="boBlock">
+        <h3>Blackout choices <span id="boCount" class="badge">0</span></h3>
+        <div class="bo-buttons">
+          <button id="btnBoUnderline" class="btn small2">+ Underline</button>
+          <button id="btnBoCrossout" class="btn small2">+ Crossout</button>
+        </div>
+        <label class="tc-chk bo-preview-chk" title="Measure SfRD's black-pixel ratio inside every underline/crossout box of this image (K)"><input type="checkbox" id="boPreview"> Preview black ratio on this image <kbd>K</kbd></label>
+        <div id="boList" class="list"></div>
+      </section>
       <section class="panel-block" id="tcBlock">
-        <h3>Table cell detection <span id="tcBadge" class="badge" title="Model status">no model</span></h3>
-        <div class="tc-form">
+        <h3 id="tcHead" class="collapsible" title="Click to show / hide"><span class="caret" id="tcCaret">&#9656;</span> Table cell detection <span id="tcBadge" class="badge" title="Model status">no model</span></h3>
+        <div class="tc-form" id="tcForm" hidden>
           <label class="tc-row"><span>Table type</span>
             <select id="tcType">
               <option value="wired">Wired (ruled)</option>

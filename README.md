@@ -1,22 +1,26 @@
 # SfRD OBB Annotator
 
 **Completely vibe coded** editor to produce oriented-bounding-box (OBB)
-annotations for SfRD.
+annotations of template pages for
+[SfRD](https://github.com/Kansallisarkisto-AI/sfrd) (Structure from
+Repeating Documents).
 
-A 100% client-side web app for loading, editing, and saving OBB
-annotations of document images, including **line items** (repeated
-groups of fields, e.g. table rows) and **empty fields**. Projects are
-saved as either:
+A 100% client-side web app for annotating document templates with
+oriented boxes, multi-labels, **line items** (repeated groups of
+fields, e.g. table rows), **empty fields**, **template groups** (SfRD
+template suggestion components) and SfRD **underline / crossout choice
+groups**. Projects are saved as either:
 
-- **SfRD-OBB** &mdash; the Label Studio "OBB" zip format (`classes.txt` +
-  one `labels/*.txt` per image), or
-- **VRDU** &mdash; the format of the
-  [VRDU benchmark](https://arxiv.org/abs/2211.15421) (`dataset.jsonl` +
-  `meta.json`), extended with oriented boxes and an empty flag.
+- **SfRD JSON** (recommended) &mdash; one human-readable
+  `annotations.json` next to `images/`, see below.
+- **SfRD-OBB** &mdash; YOLO-OBB / Label Studio "OBB" layout
+  (`classes.txt` + one `labels/*.txt` per image), which is what SfRD's
+  `--annotation_directory` reads today.
 
 Pick the format in the dropdown next to **Save Zip** (also used by
-`Ctrl+S`). **Open Zip** reads both; a zip containing a `dataset.jsonl`
-is treated as VRDU.
+`Ctrl+S`). **Open Zip** / **Open Folder** (or drag & drop) read SfRD
+JSON, SfRD-OBB, **VRDU** (import only), and plain folders of images
+such as SfRD's `suggested_templates`.
 
 ## Running it
 
@@ -64,13 +68,16 @@ line items on any one image. `notes.json` gets an extra `sfrd` section:
 "sfrd": {
   "format": "sfrd-obb", "version": 1,
   "line_item_classes": { "4": {"base": "channel", "base_index": 0, "line_item": 0}, ... },
-  "images": { "a.png": { "empty_lines": [6], "text": {"2": "Fox 9 News"} } }
+  "template_groups": ["component0"],
+  "images": { "a.png": { "template_group": "component0", "template_rank": 0,
+                         "empty_lines": [6], "text": {"2": "Fox 9 News"} } }
 }
 ```
 
 `line_item_classes` maps each numbered class id back to its field and
-line-item index, and `images` lists (0-based) label-file line numbers
-of empty fields and any field texts. The editor uses this on load to
+line-item index, `template_groups` lists the template groups, and
+`images` gives each image's template group/rank and the (0-based)
+label-file line numbers of empty fields and any field texts. The editor uses this on load to
 rebuild line items, empty flags and texts, so a saved zip re-opens
 losslessly. Without it (e.g. a plain Label Studio export) every class
 name is taken literally &mdash; a class called `class_0` is never guessed
@@ -82,55 +89,151 @@ stable id (so renaming, reordering, or deleting a class never
 requires touching every box), translating file positions to that
 internal id exactly once on load and back again on save.
 
-## VRDU zip layout (in and out)
+## SfRD JSON format (`annotations.json`)
 
 ```
 <project-name>/
-  main/
-    dataset.jsonl    # one JSON document per line (one per image)
-    meta.json        # entity -> match function, entity appearance pattern
-    images/
-      a.png ...
+  annotations.json
+  images/
+    p0_page17.png ...
 ```
 
-Each `dataset.jsonl` record is `{"filename", "file_path", "ocr",
-"annotations"}`. `ocr` only carries the page size (the editor does no
-OCR). `annotations` follow VRDU: a regular field is
-`["name", [mention, ...]]`, and a line item is
-`[["name1", "name2", ...], [[mention1, mention2, ...]]]` with one mention
-per field name. Line items are written in their line-item order.
-
-Every **mention is extended** from VRDU's `[text, bbox, segments]` to
-five fields:
-
+```json
+{
+  "format": "sfrd-annotations",
+  "version": 2,
+  "about": "Boxes: obb = 4 corners [x, y] in pixels of the image ...",
+  "project": "forms",
+  "classes": [
+    {"name": "name"},
+    {"name": "married_yes", "blackout": "underline", "choice_group": "married"},
+    {"name": "married_no", "blackout": "underline", "choice_group": "married"}
+  ],
+  "template_groups": ["component0", "component1"],
+  "images": [
+    {
+      "file": "images/p0_page17.png",
+      "width": 1200,
+      "height": 900,
+      "template_group": "component0",
+      "template_rank": 0,
+      "boxes": [
+        {"labels": ["name"], "line_item": 0, "empty": true, "text": "Jane", "obb": [[200, 190], [900, 190], [900, 235], [200, 235]]},
+        {"labels": ["married_yes"], "obb": [[280, 300], [400, 300], [400, 370], [280, 370]]},
+        {"labels": [], "obb": [[80, 50], [400, 50], [400, 100], [80, 100]]}
+      ]
+    }
+  ]
+}
 ```
-[text, bbox, segments, obb, empty]
- text     string   value typed in the Text box (empty string if none)
- bbox     [page, xmin, ymin, xmax, ymax]                  5 items
- segments []       (no OCR, so no text spans)
- obb      [page, x1, y1, x2, y2, x3, y3, x4, y4]          9 items
- empty    true / false
-```
 
-Coordinates are normalized to 0&ndash;1 like VRDU's. `obb` holds the four
-corners in the same order as SfRD-OBB, and `bbox` is the axis-aligned
-box that encloses them. So the two boxes can be told apart by length
-(5 vs. 9 items), and `page` is always 0 (one image per document). The
-extra fields are appended, and the official VRDU evaluation code reads
-mentions by position (`[0]`, `[1]`, `[2]`), so it is unaffected by them.
-`meta.json` lists every class; the appearance pattern is `line_item` for
-classes used inside line items and `unrepeated` otherwise. Match
-functions are kept from a loaded `meta.json`, else default to
-`GeneralStringMatch`. An `sfrd_extensions` key documents the
-mention layout.
+What makes it different from the older formats:
 
-On load, plain 3-field VRDU mentions work too (the bbox becomes an
-axis-aligned box). If a mention's second field has 9 items, it is read
-as an OBB. Each record needs an image in the zip with the same file name or
-the same name stem (`doc.pdf` &rarr; `doc.png`). Records without one are
-skipped, because PDFs are not rendered, and so are annotations on pages
-after the first. A gzipped `dataset.jsonl.gz` is read directly in
-browsers with `DecompressionStream`.
+- **Everything is named.** Box labels are class names, not positions in a
+  class list, so reordering or deleting classes never silently changes
+  the meaning of a file. Class names must be unique.
+- **One box, one entry.** A multi-labeled box lists all its labels once
+  (`"labels": ["a", "b"]`); its geometry is never repeated. SfRD turns
+  the labels into its column name by joining them with `->` in class-list
+  order, which is also the order of `classes`.
+- **Plain pixel geometry.** `obb` is four `[x, y]` corners in pixels of the
+  image (x right, y down from the top-left, the same corner order as
+  SfRD-OBB), with the image's `width` / `height` alongside. When writing a
+  file by hand, an axis-aligned box may be given as
+  `"rect": [x0, y0, x1, y1]` instead.
+- **Optional fields appear only when used**: `line_item` (0-based line
+  item index on that image), `empty` (`true`: the field exists in the
+  layout but is blank), `text` (the field's value). Unlabeled boxes are
+  kept (`"labels": []`).
+- **Template groups** are part of the data: each image may carry its
+  `template_group` and `template_rank`; `template_groups` gives their
+  order.
+- **Choice options are flags, not name tricks**: a class with
+  `"blackout": "underline"` or `"crossout"` is an option of the
+  `choice_group` it names (any name, e.g. the question). Class names
+  carry no meaning of their own.
+- **Readable and diffable**: pretty-printed, one box per line.
+
+Version 1 files (which marked options in-band, by a `__` / `||` name
+prefix) still open; their prefixed classes become flagged options.
+
+## Template groups (SfRD template suggestions)
+
+`structuralizer --suggest_templates` writes
+`<output>/suggested_templates/component<i>/p<rank>_<file>`: one folder
+per connected component of SfRD's alignment graph (each a separate
+template), `p0` being the component's most central page. Open that
+folder with **Open Folder&hellip;** (or drop it, or a zip of it) and
+every `component<i>` becomes a **template group**, with the `p<rank>`
+shown next to each image. Into an open project, **+ Folder** / **+ Add**
+(a zip) add such images with their groups.
+
+The image list is grouped and foldable; group headers rename (&#9998; or
+double-click) and dissolve (&#10005;). The **Template** dropdown under the
+list moves the current image into another or a new group, and
+**Copy boxes &rarr; group** copies the current image's boxes (with labels,
+line items and flags) onto the other images of its group, replacing
+theirs (undoable). Groups are saved in SfRD JSON, in `notes.json` of
+SfRD-OBB, and in the browser backup. SfRD itself still just needs the
+annotated images in `images/`.
+
+## Blackout choices (SfRD underline / crossout)
+
+SfRD can decide multiple-choice questions on a page: it measures how much
+of each option box is inked, and after subtracting each option's
+collection-wide baseline marks the darkest **underline** option
+(circled/underlined answers), or the least dark **crossout** option (the
+one left standing when the others are crossed out), as chosen.
+
+In the editor an option is a **flag on its class**: mode
+(underline / crossout) and the **choice group** it belongs to, which can
+be any name. That is how SfRD JSON stores it (`blackout`,
+`choice_group`).
+
+- **+ Underline / + Crossout** (right panel): select the option boxes of
+  one question first and they become one group. You name the group and
+  its option classes, which are created (or, for existing class names,
+  reused), flagged and assigned in reading order. With nothing selected,
+  only the classes are created.
+- In the panel, &#8644; switches a group between underline and crossout,
+  &#9998; renames it, and &#10005; turns an option back into a regular class.
+  Option classes carry a `U` / `X` tag in the class list.
+- **Preview black ratio** (`K`): computes SfRD's measure for every option
+  box of the current image in the browser (grayscale like OpenCV, Otsu
+  threshold like scikit-image, 3&times;3 dilation, ratio inside the box
+  polygon) and shows it on the canvas and in the panel, with &#10003; on the
+  option SfRD would pick from this page alone. The numbers match SfRD's
+  `compute_blackout_metric` (checked against its Python code); SfRD's
+  per-collection baseline is not applied.
+- The selection panel shows each box's SfRD label (`a->b`). A box counts
+  as an option when its *first* label in class order is an option class,
+  because SfRD looks at the start of the label. The panel warns about that
+  and other setups SfRD would treat differently than intended: several
+  boxes with the same option label on one page, groups with a single
+  option, options inside line items, and regular classes whose names start
+  with `__` / `||`.
+
+**In SfRD-OBB files**, which SfRD reads today, the flags have to be
+in-band: an option class is written to `classes.txt` as
+`__<n>_<name>` (underline) or `||<n>_<name>` (crossout), with `<n>` the
+group's number (groups named by a number keep it, others are numbered
+1, 2, &hellip;). `notes.json` records the original names and groups
+(`sfrd.choice_classes`), so the file re-opens unchanged. A plain SfRD-OBB
+file without that section is read the in-band way, and so are VRDU
+imports.
+
+## VRDU import
+
+VRDU projects ([benchmark](https://arxiv.org/abs/2211.15421):
+`main/dataset.jsonl[.gz]` + `main/meta.json`) can be opened but not
+saved. Mentions of the form `[text, bbox, segments]` become axis-aligned
+boxes, and the extended mentions written by earlier versions of this editor
+(`[text, bbox, segments, obb, empty]`) keep their oriented box and empty
+flag. Multi-labeled boxes (one mention per label) are merged back, and line
+items are kept. Each record needs an image with the same file name or name
+stem (`doc.pdf` &rarr; `doc.png`) in the zip or folder; PDFs are not
+rendered, and annotations on pages after the first are skipped. OCR data
+is ignored. Save as SfRD JSON or SfRD-OBB afterwards.
 
 ## Line items and empty fields
 
@@ -150,8 +253,8 @@ browsers with `DecompressionStream`.
   (or a new one, or back to regular fields), showing *(mixed)* when
   they differ. The tri-state **Empty field** checkbox (`E`) marks the
   selected fields as present in the layout but without a value, and
-  for a single box a **Text** field sets the value exported as the
-  VRDU mention text.
+  for a single box a **Text** field sets the field value (saved in SfRD
+  JSON as `text`).
 - **On the canvas** each line item gets a dashed outline with its `#index`
   tag (toggle with **&#9776; Line items** / `I`). Empty fields are drawn
   dashed with a &empty; mark. Double-click a box to select its whole line
@@ -164,7 +267,7 @@ browsers with `DecompressionStream`.
 
 ## Features
 
-- **Open / New / Save** — open an existing zip (SfRD-OBB or VRDU), or click **New Project** to
+- **Open / New / Save** — open an existing zip or folder (SfRD JSON, SfRD-OBB, VRDU, or images), or click **New Project** to
   start from a blank project (one default class, no images) and build up
   from scratch. **Save Zip** re-packages everything (images copied
   byte-for-byte, uncompressed for speed; annotations regenerated)
@@ -226,9 +329,9 @@ browsers with `DecompressionStream`.
 - **Unlabeled boxes** — unticking a box's last label keeps the box: it
   is drawn in grey with a `?`, stays selectable (click, rubber band,
   `Ctrl+A`) and can be given a label again from the checklist. The
-  status bar counts them. Neither export format can represent a box
-  without a class, so they are left out of saved zips (a toast says
-  how many) but are kept in the browser backup. Deleting a whole class
+  status bar counts them. SfRD JSON keeps them; SfRD-OBB cannot represent
+  a box without a class, so they are left out there (a toast says how
+  many). Deleting a whole class
   still removes boxes left with no labels, after the confirmation.
 - **Multi-labeling** — the right-hand "Labels for selection" panel is
   a tri-state checklist of every class: unchecked = no selected box
@@ -341,10 +444,11 @@ Notes:
 | `I` | Toggle line-item outlines / numbers |
 | `G` / `Shift+G` | Group selection into a new line item / remove selection from line items |
 | `E` | Toggle "empty field" on the selection |
+| `K` | Toggle the blackout (underline/crossout) black-ratio preview |
 | Double-click box | Select its whole line item |
 | `?` / `F1` | Open / close the help dialog |
 | Click same spot repeatedly | Cycle through stacked boxes |
-| `Ctrl+S` | Save zip (format chosen next to **Save Zip**) |
+| `Ctrl+S` | Save zip (SfRD JSON or SfRD-OBB, chosen next to **Save Zip**) |
 
 ## Troubleshooting
 
@@ -359,7 +463,8 @@ of failing silently.
 ```
 index.html            page shell
 style.css             styling
-app.js                application logic (incl. SfRD-OBB / VRDU load + save)
+app.js                application logic (SfRD JSON / SfRD-OBB load + save, VRDU import,
+                      template groups, blackout preview)
 idb-migrate.js        one-time move of browser data from the pre-rename database names
 table-cells.js        table-cell detection (onnxruntime-web pipeline, reading order, tiling/merge)
 vendor/jszip.min.js   bundled ZIP library (MIT licensed, JSZip project)
