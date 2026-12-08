@@ -154,9 +154,6 @@ What makes it different from the older formats:
   carry no meaning of their own.
 - **Readable and diffable**: pretty-printed, one box per line.
 
-Version 1 files (which marked options in-band, by a `__` / `||` name
-prefix) still open; their prefixed classes become flagged options.
-
 ## Template groups (SfRD template suggestions)
 
 `structuralizer --suggest_templates` writes
@@ -226,11 +223,9 @@ imports.
 
 VRDU projects ([benchmark](https://arxiv.org/abs/2211.15421):
 `main/dataset.jsonl[.gz]` + `main/meta.json`) can be opened but not
-saved. Mentions of the form `[text, bbox, segments]` become axis-aligned
-boxes, and the extended mentions written by earlier versions of this editor
-(`[text, bbox, segments, obb, empty]`) keep their oriented box and empty
-flag. Multi-labeled boxes (one mention per label) are merged back, and line
-items are kept. Each record needs an image with the same file name or name
+saved. Mentions (`[text, bbox, segments]`) become axis-aligned boxes;
+mentions with identical geometry in one line item (or outside line items)
+are merged into one multi-labeled box, and line items are kept. Each record needs an image with the same file name or name
 stem (`doc.pdf` &rarr; `doc.png`) in the zip or folder; PDFs are not
 rendered, and annotations on pages after the first are skipped. OCR data
 is ignored. Save as SfRD JSON or SfRD-OBB afterwards.
@@ -358,11 +353,9 @@ is ignored. Save as SfRD JSON or SfRD-OBB afterwards.
   Note: browser storage under `file://` can behave a little
   differently from a normal `https://` site depending on the browser,
   so treat it as a convenience, not a substitute for saving a zip.
-  The backup includes line items, empty flags, texts and the chosen save
-  format. (Backups and downloaded models from before the rename to
-  *SfRD OBB Annotator* are moved to the new browser databases
-  automatically the first time the page opens, where the browser
-  supports `indexedDB.databases()`.)
+  The backup includes line items, empty flags, texts, template groups,
+  choice groups and the chosen save format. Backups made by other
+  versions of the editor are not offered for restore.
 - **Table cell detection (ONNX, in-browser)** — the right-hand
   *Table cell detection* panel runs the PaddlePaddle RT-DETR-L wired /
   wireless table-cell detectors locally with onnxruntime-web (WASM) and
@@ -465,7 +458,6 @@ index.html            page shell
 style.css             styling
 app.js                application logic (SfRD JSON / SfRD-OBB load + save, VRDU import,
                       template groups, blackout preview)
-idb-migrate.js        one-time move of browser data from the pre-rename database names
 table-cells.js        table-cell detection (onnxruntime-web pipeline, reading order, tiling/merge)
 vendor/jszip.min.js   bundled ZIP library (MIT licensed, JSZip project)
 vendor/ort/           onnxruntime-web (MIT): ort.wasm.min.js + embedded WASM runtime

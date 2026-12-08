@@ -112,17 +112,6 @@ function makeBox(im, pts, labels, props) {
   return b;
 }
 
-function ensureImageLineItemFields(im) {
-  if (!Array.isArray(im.lineItems)) im.lineItems = [];
-  if (!(im.nextLiId > 0)) im.nextLiId = 1;
-  (im.boxes || []).forEach(function (b) {
-    if (b.li === undefined) b.li = null;
-    if (b.empty === undefined) b.empty = false;
-    if (typeof b.text !== "string") b.text = "";
-    if (b.li != null && b.li >= im.nextLiId) im.nextLiId = b.li + 1;
-  });
-}
-
 // Ordered, non-empty line items of an image: [{id, index, boxes:[Box]}].
 function effectiveLineItems(im) {
   var byId = new Map();
@@ -345,22 +334,20 @@ async function parseSfrdJsonProject(ctx) {
   catch (e) { throw new Error(pickBaseName(ctx.jsonEntry.path) + " is not valid JSON: " + e.message); }
   if (!doc || doc.format !== "sfrd-annotations") throw new Error(pickBaseName(ctx.jsonEntry.path) + " is not an SfRD JSON annotation file (\"format\" must be \"sfrd-annotations\").");
   var notes = [];
-  if (doc.version > 2) notes.push("annotations.json is format version " + doc.version + "; this editor knows up to version 2 \u2014 unknown fields were ignored.");
+  if (doc.version !== 2) notes.push("annotations.json is format version " + doc.version + "; this editor reads version 2 \u2014 unknown fields were ignored.");
 
-  // version 1 marked choice options in-band (name prefix __ / ||); from version 2 on they are
-  // flags on the class: {"name", "blackout": "underline"|"crossout", "choice_group": "..."}
-  var inband = !(doc.version >= 2);
+  // choice options are flags on the class: {"name", "blackout": "underline"|"crossout", "choice_group": "..."}
   var classNames = [], classFlags = [];
   function classIdx(name) {
     var i = classNames.indexOf(name);
-    if (i < 0) { classNames.push(name); classFlags.push(inband ? inbandBlackout(name) : null); i = classNames.length - 1; }
+    if (i < 0) { classNames.push(name); classFlags.push(null); i = classNames.length - 1; }
     return i;
   }
   (doc.classes || []).forEach(function (c) {
     var n = typeof c === "string" ? c : (c && c.name);
     if (typeof n !== "string" || !n) return;
     var k = classIdx(n);
-    if (!inband && c && typeof c === "object") classFlags[k] = normBlackout(c.blackout, c.choice_group);
+    if (c && typeof c === "object") classFlags[k] = normBlackout(c.blackout, c.choice_group);
   });
 
   var baseDir = ctx.jsonEntry.path.indexOf("/") >= 0 ? ctx.jsonEntry.path.replace(/[^/]*$/, "") : "";
@@ -482,7 +469,7 @@ async function parseSfrdObbProject(ctx) {
     if (le) {
       var parsed = parseLabelText(await le.entry.async("string"), posInfo);
       totalNonExactMerges += parsed.nonExactMerges;
-      var extra = sfrdImages[ie.name] || sfrdImages[stem] || {};
+      var extra = sfrdImages[ie.name] || {};
       var emptySet = new Set(extra.empty_lines || []);
       var texts = extra.text || {};
       boxesRaw = parsed.boxes.map(function (b) {
@@ -494,7 +481,7 @@ async function parseSfrdObbProject(ctx) {
         return { pts: b.pts, labels: b.labels, li: b.li, empty: empty, text: text };
       });
     }
-    var ex = sfrdImages[ie.name] || sfrdImages[stem] || {};
+    var ex = sfrdImages[ie.name] || {};
     var tp = templateInfoFromPath(ie.path);
     images.push({
       name: ie.name, path: ie.path, _entry: ie.entry, boxesRaw: boxesRaw,
@@ -514,8 +501,7 @@ async function parseSfrdObbProject(ctx) {
 }
 
 /* ---- VRDU zip (main/dataset.jsonl + main/meta.json + images) --------------------------------
- * Import only. Reads the extended mentions of earlier versions of this editor ([text, bbox, segments, obb, empty]) as well
- * as plain VRDU ones ([text, bbox, segments]). Every dataset record needs a matching image file
+ * Import only. Mentions [text, bbox, segments] become axis-aligned boxes. Every dataset record needs a matching image file
  * (same file name, or same name stem) somewhere in the zip; records without one are skipped,
  * since the original corpus ships PDFs, which this tool cannot render. */
 async function readMaybeGzipText(entry, path) {
@@ -555,23 +541,13 @@ async function parseVrduProject(ctx) {
 
   function mentionToRaw(m, labelIdx, liIdx) {
     if (!Array.isArray(m)) { badMentions++; return null; }
-    var quad = null;
-    if (Array.isArray(m[3]) && m[3].length === 9) quad = m[3];          // extended: obb field
-    else if (Array.isArray(m[1]) && m[1].length === 9) quad = m[1];     // obb given in place of bbox
-    var page, pts;
-    if (quad) {
-      page = quad[0];
-      pts = quad.slice(1, 9).map(Number);
-    } else if (Array.isArray(m[1]) && m[1].length === 5) {
-      var b = m[1].map(Number);
-      page = b[0];
-      pts = [b[1], b[2], b[3], b[2], b[3], b[4], b[1], b[4]];
-    } else { badMentions++; return null; }
+    if (!Array.isArray(m[1]) || m[1].length !== 5) { badMentions++; return null; }
+    var b = m[1].map(Number), page = b[0];
+    var pts = [b[1], b[2], b[3], b[2], b[3], b[4], b[1], b[4]];
     if (pts.some(function (v) { return !isFinite(v); })) { badMentions++; return null; }
     if (page !== 0) { otherPage++; return null; }
     return {
       pts: pts, label: labelIdx, li: liIdx,
-      empty: m[4] === true,
       text: typeof m[0] === "string" ? m[0] : ""
     };
   }
@@ -609,10 +585,10 @@ async function parseVrduProject(ctx) {
     // a multi-labeled box is written as one mention per label: merge identical geometry back
     var groups = new Map(), boxesRaw = [];
     raws.forEach(function (r) {
-      var key = canonicalPolyKey(r.pts) + "#" + (r.li == null ? "-" : r.li) + "#" + (r.empty ? 1 : 0);
+      var key = canonicalPolyKey(r.pts) + "#" + (r.li == null ? "-" : r.li);
       var g = groups.get(key);
       if (!g) {
-        g = { pts: new Float64Array(r.pts), labels: [], li: r.li, empty: r.empty, text: r.text };
+        g = { pts: new Float64Array(r.pts), labels: [], li: r.li, empty: false, text: r.text };
         groups.set(key, g);
         boxesRaw.push(g);
       }
@@ -631,7 +607,7 @@ async function parseVrduProject(ctx) {
   if (!classNames.length) classNames.push("object");
   return {
     projectName: ctx.datasetEntry.path.split("/")[0] || "annotations",
-    classNames: classNames, classFlags: classNames.map(inbandBlackout), images: images, templateGroups: collectGroupOrder(images, []), notes: notesOut
+    classNames: classNames, classFlags: [], images: images, templateGroups: collectGroupOrder(images, []), notes: notesOut
   };
 }
 
@@ -1077,8 +1053,6 @@ async function saveSfrdJsonZip() {
  *  save mechanism; this is purely a local crash/reload safety net.
  * ----------------------------------------------------------------- */
 var IDB_NAME = "sfrd_obb_annotator_db";
-// backups written by earlier versions of the app (before the rename) are moved over on first open
-var LEGACY_IDB_NAME = "yolo_obb_editor_db";
 var IDB_VERSION = 1;
 var idbOpenPromise = null;
 var AUTOSAVE_ENABLED = !!(typeof window !== "undefined" && window.indexedDB);
@@ -1093,12 +1067,7 @@ function openIDB() {
       if (!db.objectStoreNames.contains("images")) db.createObjectStore("images", { keyPath: "name" });
       if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta", { keyPath: "key" });
     };
-    req.onsuccess = function (e) {
-      var db = e.target.result;
-      var mig = window.SfrdIdbMigrate ? window.SfrdIdbMigrate.migrateInto(LEGACY_IDB_NAME, db) : Promise.resolve();
-      mig.catch(function (err) { console.warn("[sfrd-obb-annotator] legacy backup migration failed:", err); })
-        .then(function () { resolve(db); });
-    };
+    req.onsuccess = function (e) { resolve(e.target.result); };
     req.onerror = function (e) { reject((e.target && e.target.error) || new Error("IndexedDB open failed")); };
   });
   return idbOpenPromise;
@@ -1220,7 +1189,7 @@ async function runAutosave(full) {
       saveFormat: state.saveFormat,
       templateGroups: state.templateGroups,
       perImageTemplate: perImageTemplate,
-      schema: 4,
+      schema: AUTOSAVE_SCHEMA,
       savedAt: Date.now()
     });
     setAutosaveStatus("Backed up " + new Date().toLocaleTimeString());
@@ -1242,12 +1211,13 @@ async function clearAllPersistence() {
   }
 }
 
+var AUTOSAVE_SCHEMA = 4; // backups of any other schema are not offered for restore
 var pendingRestoreMeta = null;
 async function checkForAutosavedProject() {
   if (!AUTOSAVE_ENABLED) return;
   try {
     var meta = await idbGet("meta", "current");
-    if (meta && meta.imageOrder) showRestoreBanner(meta);
+    if (meta && meta.imageOrder && meta.schema === AUTOSAVE_SCHEMA) showRestoreBanner(meta);
   } catch (err) {
     console.warn("[sfrd-obb-annotator] could not check for an autosaved project:", err);
     AUTOSAVE_ENABLED = false;
@@ -1276,30 +1246,27 @@ async function restoreAutosavedProject() {
       if (!rec) { console.warn("[sfrd-obb-annotator] missing stored image data for", name, "-- skipped"); continue; }
       var url = URL.createObjectURL(rec.blob);
       var boxesRaw = meta.perImageBoxes[name] || [];
-      // older backups (schema 1) have no li/empty/text -- they default to regular, non-empty boxes
+      // li / empty / text are only stored when set
       var boxes = boxesRaw.map(function (b) {
         return {
           id: b.id, pts: new Float64Array(b.pts), labels: b.labels.slice(),
-          li: b.li != null ? b.li : null, empty: !!b.empty, text: typeof b.text === "string" ? b.text : ""
+          li: b.li != null ? b.li : null, empty: !!b.empty, text: b.text || ""
         };
       });
       boxes.forEach(recomputeBBox);
-      var rimg = {
+      var tpl = meta.perImageTemplate[name];
+      images.push({
         name: name, path: name, width: rec.width, height: rec.height,
         blob: rec.blob, url: url, boxes: boxes,
-        nextBoxId: (meta.perImageNextBoxId && meta.perImageNextBoxId[name]) || 1,
-        lineItems: ((meta.perImageLineItems && meta.perImageLineItems[name]) || []).slice(),
-        nextLiId: (meta.perImageNextLiId && meta.perImageNextLiId[name]) || 1,
-        group: (meta.perImageTemplate && meta.perImageTemplate[name] && meta.perImageTemplate[name].group) || null,
-        rank: (meta.perImageTemplate && meta.perImageTemplate[name] && meta.perImageTemplate[name].rank != null) ? meta.perImageTemplate[name].rank : null
-      };
-      ensureImageLineItemFields(rimg);
-      images.push(rimg);
+        nextBoxId: meta.perImageNextBoxId[name],
+        lineItems: meta.perImageLineItems[name].slice(),
+        nextLiId: meta.perImageNextLiId[name],
+        group: tpl ? tpl.group : null,
+        rank: tpl && tpl.rank != null ? tpl.rank : null
+      });
     }
-    // backups before schema 4 had no blackout flags: read those the in-band way
-    state.classes = (meta.classes || []).map(function (c) {
-      var bo = (meta.schema || 0) >= 4 ? (c.blackout ? normBlackout(c.blackout.mode, c.blackout.group) : null) : inbandBlackout(c.name);
-      return { cid: c.cid, name: c.name, blackout: bo };
+    state.classes = meta.classes.map(function (c) {
+      return { cid: c.cid, name: c.name, blackout: c.blackout ? normBlackout(c.blackout.mode, c.blackout.group) : null };
     });
     if (!state.classes.length) state.classes = [{ cid: uid(), name: "object", blackout: null }];
     state.classVisible = meta.classVisible || {};
@@ -1307,7 +1274,7 @@ async function restoreAutosavedProject() {
     uid._n = Math.max(uid._n || 0, meta.uidCounter || 0);
     state.images = images;
     state.projectName = meta.projectName || "annotations";
-    state.templateGroups = Array.isArray(meta.templateGroups) ? meta.templateGroups.slice() : [];
+    state.templateGroups = meta.templateGroups.slice();
     setSaveFormat(meta.saveFormat === "sfrd" ? "sfrd" : "json");
     state.currentImageIndex = -1;
     state.selection = new Set();
@@ -2878,7 +2845,7 @@ function renderFieldProps(host, im, boxes) {
     tRow.appendChild(el("label", null, "Text"));
     var ti = el("input", "fp-text");
     ti.type = "text";
-    ti.placeholder = box.empty ? "(empty field)" : "value (optional, for VRDU)";
+    ti.placeholder = box.empty ? "(empty field)" : "value (optional)";
     ti.value = box.text || "";
     ti.spellcheck = false;
     ti.addEventListener("change", function () { setBoxText(im, box, ti.value); });
@@ -2904,7 +2871,7 @@ function renderFieldProps(host, im, boxes) {
  * ----------------------------------------------------------------- */
 
 // SfRD's in-band convention, used to READ files that only have names (SfRD-OBB without our
-// notes.json, VRDU, SfRD JSON v1): "__<n>..." = underline, "||<n>..." = crossout, group = first number.
+// notes.json): "__<n>..." = underline, "||<n>..." = crossout, group = first number.
 function inbandBlackout(name) {
   if (typeof name !== "string") return null;
   var mode = name.indexOf("__") === 0 ? "underline" : name.indexOf("||") === 0 ? "crossout" : null;
