@@ -151,6 +151,16 @@ function lineItemIndexMap(im) {
   return m;
 }
 
+// A box is shown unless ALL of its labels belong to hidden classes. Boxes with no labels at all
+// ("unlabeled", e.g. after unticking their last label) are always shown, in UNLABELED_COLOR, so
+// they can still be selected and given a label again.
+var UNLABELED_COLOR = "#6e7480"; // mid grey: readable on white pages and on the dark canvas
+function boxIsVisible(b) {
+  if (!b.labels.length) return true;
+  for (var i = 0; i < b.labels.length; i++) if (state.classVisible[b.labels[i]] !== false) return true;
+  return false;
+}
+
 var LI_COLORS = ["#7fd1ff", "#ffb454", "#c38fff", "#48d597", "#ff7eb6", "#e6e86b"];
 function lineItemColor(index) { return LI_COLORS[index % LI_COLORS.length]; }
 
@@ -635,6 +645,9 @@ function setSaveFormat(fmtName) {
 
 async function saveZip() {
   if (!state.loaded) return;
+  var nUnlabeled = 0;
+  state.images.forEach(function (im) { im.boxes.forEach(function (b) { if (!b.labels.length) nUnlabeled++; }); });
+  if (nUnlabeled) toast(nUnlabeled + " unlabeled box(es) are not exported \u2014 give them a label to include them (they stay in the editor and the browser backup).", "err");
   if (state.saveFormat === "vrdu") return saveVrduZip();
   return saveSfrdObbZip();
 }
@@ -1278,23 +1291,22 @@ function drawOverlay() {
   var emptyByColor = new Map(); // same, for boxes flagged "empty" (drawn dashed)
   var visibleCount = 0, culledCount = 0, hiddenCount = 0;
   var visList = [];
+  var unlabeledList = [];
   var byCombo = new Map(); // label-combo key -> { cids, boxes } (only when colorByLabels)
 
   for (var i = 0; i < boxes.length; i++) {
     var box = boxes[i];
-    if (!box.labels.length) continue;
-    var anyVisible = false;
-    for (var li = 0; li < box.labels.length; li++) {
-      if (state.classVisible[box.labels[li]] !== false) { anyVisible = true; break; }
-    }
-    if (!anyVisible) { hiddenCount++; continue; }
+    if (!boxIsVisible(box)) { hiddenCount++; continue; }
     var bb = box.bbox;
     if (bb[2] < vx0 || bb[0] > vx1 || bb[3] < vy0 || bb[1] > vy1) { culledCount++; continue; }
     visibleCount++;
     visList.push(box);
-    var primaryCid = box.labels[0];
-    var cls = classByCid(primaryCid);
-    var color = cls ? classColorCache(primaryCid) : "#888";
+    var color;
+    if (!box.labels.length) { color = UNLABELED_COLOR; unlabeledList.push(box); }
+    else {
+      var primaryCid = box.labels[0];
+      color = classByCid(primaryCid) ? classColorCache(primaryCid) : "#888";
+    }
     var arr = byColor.get(color);
     if (!arr) { arr = []; byColor.set(color, arr); }
     if (state.colorByLabels) {
@@ -1400,6 +1412,19 @@ function drawOverlay() {
     ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
   }
 
+  // unlabeled boxes: a "?" in the middle when the box is big enough on screen
+  if (unlabeledList.length) {
+    ctx.font = "bold 14px system-ui, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillStyle = UNLABELED_COLOR;
+    unlabeledList.forEach(function (ub) {
+      var a = worldToScreen(ub.bbox[0], ub.bbox[1], im), z = worldToScreen(ub.bbox[2], ub.bbox[3], im);
+      if (z[0] - a[0] < 14 || z[1] - a[1] < 12) return;
+      ctx.fillText("?", (a[0] + z[0]) / 2, (a[1] + z[1]) / 2);
+    });
+    ctx.textAlign = "start"; ctx.textBaseline = "alphabetic";
+  }
+
   // line items: dashed outline around each line item's boxes, numbered with its export index
   var liList = effectiveLineItems(im);
   if (state.showLineItems && liList.length) drawLineItemHulls(ctx, im, v, liList, vx0, vy0, vx1, vy1);
@@ -1467,6 +1492,7 @@ function drawOverlay() {
   dom.statusText.textContent =
     boxes.length + " boxes on image \u00b7 " + visibleCount + " shown" +
     (hiddenCount ? " \u00b7 " + hiddenCount + " class-hidden" : "") +
+    (unlabeledList.length ? " \u00b7 " + unlabeledList.length + " unlabeled" : "") +
     (overlapCount ? " \u00b7 " + overlapCount + " overlapping" : "") +
     (liList.length ? " \u00b7 " + liList.length + " line item" + (liList.length === 1 ? "" : "s") : "") +
     (sel.size ? " \u00b7 " + sel.size + " selected" : "") +
@@ -1668,10 +1694,7 @@ function findBoxesAtScreen(sx, sy) {
   var boxes = im.boxes, out = [];
   for (var i = boxes.length - 1; i >= 0; i--) {
     var b = boxes[i];
-    if (!b.labels.length) continue;
-    var anyVisible = false;
-    for (var li = 0; li < b.labels.length; li++) if (state.classVisible[b.labels[li]] !== false) { anyVisible = true; break; }
-    if (!anyVisible) continue;
+    if (!boxIsVisible(b)) continue;
     var bb = b.bbox;
     if (nx < bb[0] || nx > bb[2] || ny < bb[1] || ny > bb[3]) continue;
     if (pointInPolygonNorm(nx, ny, b.pts)) out.push(b);
@@ -1699,10 +1722,7 @@ function boxesInRectScreen(x0, y0, x1, y1) {
   var hi = screenToWorldNorm(Math.max(x0, x1), Math.max(y0, y1), im);
   var out = [];
   im.boxes.forEach(function (b) {
-    if (!b.labels.length) return;
-    var anyVisible = false;
-    for (var li = 0; li < b.labels.length; li++) if (state.classVisible[b.labels[li]] !== false) { anyVisible = true; break; }
-    if (!anyVisible) return;
+    if (!boxIsVisible(b)) return;
     var bb = b.bbox;
     // select if box bbox intersects the rect (fast, intuitive for rubber-band)
     if (bb[2] < lo[0] || bb[0] > hi[0] || bb[3] < lo[1] || bb[1] > hi[1]) return;
@@ -2183,10 +2203,7 @@ function selectAll() {
   if (!im) return;
   var s = new Set();
   im.boxes.forEach(function (b) {
-    if (!b.labels.length) return;
-    var vis = false;
-    for (var i = 0; i < b.labels.length; i++) if (state.classVisible[b.labels[i]] !== false) { vis = true; break; }
-    if (vis) s.add(b.id);
+    if (boxIsVisible(b)) s.add(b.id);
   });
   state.selection = s;
   syncSelectionPanels();
@@ -3057,7 +3074,7 @@ function syncSelectionPanels() {
     if (box) {
       var info = el("div", null);
       var liIdx = box.li != null ? lineItemIndexMap(im).get(box.li) : undefined;
-      info.appendChild(el("div", null, "Box #" + box.id + "  \u00b7  " + box.labels.length + " label(s)" +
+      info.appendChild(el("div", null, "Box #" + box.id + "  \u00b7  " + (box.labels.length ? box.labels.length + " label(s)" : "unlabeled") +
         (liIdx !== undefined ? "  \u00b7  line item #" + liIdx : "") + (box.empty ? "  \u00b7  empty" : "")));
       var grid = el("div", "coord-grid");
       ["1", "2", "3", "4"].forEach(function (lbl, idx) {

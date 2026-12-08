@@ -223,6 +223,13 @@ browsers with `DecompressionStream`.
   nudge the selection by 1px (10px with Shift). `B` draws a brand new
   axis-aligned box (assigned to the first class by default — then use
   the label checklist to correct it).
+- **Unlabeled boxes** — unticking a box's last label keeps the box: it
+  is drawn in grey with a `?`, stays selectable (click, rubber band,
+  `Ctrl+A`) and can be given a label again from the checklist. The
+  status bar counts them. Neither export format can represent a box
+  without a class, so they are left out of saved zips (a toast says
+  how many) but are kept in the browser backup. Deleting a whole class
+  still removes boxes left with no labels, after the confirmation.
 - **Multi-labeling** — the right-hand "Labels for selection" panel is
   a tri-state checklist of every class: unchecked = no selected box
   has it, filled = all of them have it, half-filled = some do.
